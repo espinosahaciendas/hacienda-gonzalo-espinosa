@@ -64,7 +64,8 @@ let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
 const TABLE_PAGE_SIZE = 25;
-const APP_BUILD = "20261126-resumen-solo-liquidacion-confirmada-v35";
+const APP_BUILD = "20261126-resumen-comprador-iva-provisorio-v36";
+const BUYER_PROVISIONAL_IVA_RATE = 0.105;
 
 const currency = new Intl.NumberFormat("es-AR", {
   style: "currency",
@@ -5178,8 +5179,8 @@ function buyerSummaryMetrics(operation) {
     ? operation.draftData?.liquidacion || operation.liquidacion || {}
     : {};
   const gross = Number(liquidation.brutoComp || lineTotals.gross || operation.total || 0);
-  const invoiced = liquidationConfirmed ? Number(liquidation.importeFacturado || 0) : 0;
-  const iva = liquidationConfirmed ? Number(liquidation.ivaComp || 0) : 0;
+  const invoiced = liquidationConfirmed ? Number(liquidation.importeFacturado || 0) : gross;
+  const iva = liquidationConfirmed ? Number(liquidation.ivaComp || 0) : gross * BUYER_PROVISIONAL_IVA_RATE;
   const cash = liquidationConfirmed ? Number(liquidation.efectivoComp || 0) : 0;
   const settled = invoiced + cash;
   const buyerTotal = settled + iva;
@@ -5192,7 +5193,8 @@ function buyerSummaryMetrics(operation) {
     settled,
     buyerTotal,
     difference: gross - settled,
-    price: lineTotals.kilos ? gross / lineTotals.kilos : 0
+    price: lineTotals.kilos ? gross / lineTotals.kilos : 0,
+    liquidationConfirmed
   };
 }
 
@@ -5209,8 +5211,10 @@ function buyerSummaryTotals(rows = []) {
     acc.settled += metrics.settled;
     acc.buyerTotal += metrics.buyerTotal;
     acc.difference += metrics.difference;
+    acc.confirmedOperations += metrics.liquidationConfirmed ? 1 : 0;
+    acc.provisionalOperations += metrics.liquidationConfirmed ? 0 : 1;
     return acc;
-  }, { operations: 0, heads: 0, kilos: 0, gross: 0, invoiced: 0, iva: 0, cash: 0, settled: 0, buyerTotal: 0, difference: 0 });
+  }, { operations: 0, heads: 0, kilos: 0, gross: 0, invoiced: 0, iva: 0, cash: 0, settled: 0, buyerTotal: 0, difference: 0, confirmedOperations: 0, provisionalOperations: 0 });
 }
 
 function selectedBuyerSummaryRows() {
@@ -5366,10 +5370,15 @@ function printBuyerSummary() {
     const groupAverage = group.totals.heads ? group.totals.kilos / group.totals.heads : 0;
     const groupPrice = group.totals.kilos ? group.totals.gross / group.totals.kilos : 0;
     const operationIds = group.items.map((row) => row.operation.id).filter(Boolean).join(" / ");
-    const hasSettlement = group.totals.invoiced || group.totals.cash || group.totals.iva;
-    const settlement = hasSettlement
-      ? `<h3>Composicion informada</h3><table class="compact"><thead><tr><th>Facturado neto</th><th>Efectivo</th><th>IVA</th><th>Total a abonar</th></tr></thead><tbody><tr><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount total">${moneyValue(group.totals.buyerTotal)}</td></tr></tbody></table>`
-      : `<p class="muted">La composicion entre facturado, IVA y efectivo se incorporara con las liquidaciones definitivas.</p>`;
+    const settlementTitle = group.totals.provisionalOperations
+      ? group.totals.confirmedOperations
+        ? "Composicion combinada: provisoria y confirmada"
+        : "Composicion provisoria - 100% facturado"
+      : "Composicion segun liquidaciones confirmadas";
+    const settlementNote = group.totals.provisionalOperations
+      ? `<p class="muted">En las operaciones sin liquidacion confirmada se calcula provisoriamente todo facturado, IVA ${plainNumberValue(BUYER_PROVISIONAL_IVA_RATE * 100)}% y efectivo $ 0,00. Al confirmar cada liquidacion, esta composicion se actualiza automaticamente.</p>`
+      : "";
+    const settlement = `<h3>${settlementTitle}</h3><table class="compact"><thead><tr><th>Facturado neto</th><th>IVA</th><th>Efectivo</th><th>Total a abonar</th></tr></thead><tbody><tr><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount total">${moneyValue(group.totals.buyerTotal)}</td></tr></tbody></table>${settlementNote}`;
     return `<section class="provisional-sheet"><h2>Tropa ${escapeHtml(group.label)}</h2><p class="muted">Operaciones incluidas: ${escapeHtml(operationIds || plainNumberValue(group.totals.operations))}</p><div class="provisional-total"><div><span>Animales</span><strong>${plainNumberValue(group.totals.heads)}</strong></div><div><span>Kilos totales</span><strong>${plainNumberValue(group.totals.kilos)} kg</strong></div><div><span>Promedio</span><strong>${plainNumberValue(groupAverage)} kg/cab</strong></div><div><span>Precio comprador</span><strong>${moneyValue(groupPrice)} / kg</strong></div><div class="main"><span>Importe total de la hacienda</span><strong>${moneyValue(group.totals.gross)}</strong></div></div>${settlement}</section>`;
   }).join("");
   const sellerRows = sellers.map((seller) => `<tr><td>${escapeHtml(seller.name)}</td><td class="amount">${plainNumberValue(seller.totals.heads)}</td><td class="amount">${plainNumberValue(seller.totals.kilos)}</td><td class="amount">${moneyValue(seller.totals.gross)}</td><td class="amount">${moneyValue(seller.totals.invoiced)}</td><td class="amount">${moneyValue(seller.totals.iva)}</td><td class="amount">${moneyValue(seller.totals.cash)}</td><td class="amount">${moneyValue(seller.totals.buyerTotal)}</td></tr>`).join("");
