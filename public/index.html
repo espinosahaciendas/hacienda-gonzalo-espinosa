@@ -1520,23 +1520,26 @@
               </div>
               <details class="calculator-panel sale-calculator-panel">
                 <summary>Calculadora de pesada por tickets</summary>
-                <p class="subtle">Sume varios tickets de balanza para obtener bruto, neto y promedio mientras carga la venta.</p>
+                <p class="subtle">Cargue kilos y animales por ticket para obtener automáticamente los totales y el promedio.</p>
                 <div class="form-grid">
                   <label>Ticket kg<input id="calc-ticket-kg" inputmode="decimal" placeholder="Kg del ticket"></label>
+                  <label>Animales del ticket<input id="calc-ticket-heads" type="number" min="0" step="1" placeholder="Cantidad"></label>
                   <label>Detalle ticket<input id="calc-ticket-note" placeholder="Opcional"></label>
                   <label class="button-label"><button type="button" class="ghost-button" id="calc-ticket-add">Agregar ticket</button></label>
                   <label>Desbaste %<input id="calc-weight-shrink" inputmode="decimal" value="0"></label>
-                  <label>Cabezas<input id="calc-weight-heads" inputmode="decimal"></label>
+                  <label>Cabezas totales<input id="calc-weight-heads" inputmode="decimal" placeholder="Automático si todos los tickets tienen cantidad"></label>
                   <label>Merma / ajuste kg<input id="calc-weight-adjust" inputmode="decimal" value="0"></label>
                 </div>
+                <p class="subtle" id="calc-weight-heads-hint">Puede cargar un total manual o informar los animales en cada ticket.</p>
                 <div class="table-wrap compact-table">
                   <table>
-                    <thead><tr><th>Ticket</th><th>Kg</th><th>Detalle</th><th></th></tr></thead>
+                    <thead><tr><th>Ticket</th><th>Kg</th><th>Animales</th><th>Detalle</th><th></th></tr></thead>
                     <tbody id="calc-ticket-body"></tbody>
                   </table>
                 </div>
                 <div class="cc-grid">
                   <div><span>Kg bruto total</span><strong id="calc-weight-gross-total">0 kgs</strong></div>
+                  <div><span>Animales total</span><strong id="calc-weight-heads-total">0</strong></div>
                   <div><span>Kg netos</span><strong id="calc-weight-net">0 kgs</strong></div>
                   <div><span>Promedio</span><strong id="calc-weight-average">0 kgs/cab</strong></div>
                 </div>

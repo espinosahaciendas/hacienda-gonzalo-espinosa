@@ -64,7 +64,7 @@ let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
 const TABLE_PAGE_SIZE = 25;
-const APP_BUILD = "20261120-imputacion-parcial-v32";
+const APP_BUILD = "20261126-cabezas-por-ticket-v33";
 
 const currency = new Intl.NumberFormat("es-AR", {
   style: "currency",
@@ -9297,35 +9297,57 @@ function renderCategories() {
 
 function renderWeightCalculator() {
   const gross = state.weightTickets.reduce((sum, ticket) => sum + Number(ticket.kg || 0), 0);
+  const ticketHeads = state.weightTickets.reduce((sum, ticket) => sum + Number(ticket.heads || 0), 0);
+  const ticketsWithHeads = state.weightTickets.filter((ticket) => Number(ticket.heads || 0) > 0).length;
+  const allTicketsHaveHeads = state.weightTickets.length > 0 && ticketsWithHeads === state.weightTickets.length;
   const shrink = parseMoneyInput($("#calc-weight-shrink").value);
-  const heads = parseMoneyInput($("#calc-weight-heads").value);
+  const headsInput = $("#calc-weight-heads");
+  if (allTicketsHaveHeads) {
+    headsInput.value = plainNumberValue(ticketHeads);
+    headsInput.dataset.automatic = "true";
+  } else if (headsInput.dataset.automatic === "true") {
+    headsInput.value = "";
+    delete headsInput.dataset.automatic;
+  }
+  headsInput.readOnly = allTicketsHaveHeads;
+  const heads = allTicketsHaveHeads ? ticketHeads : parseMoneyInput(headsInput.value);
   const adjust = parseMoneyInput($("#calc-weight-adjust").value);
   const net = Math.max(gross * (1 - shrink / 100) + adjust, 0);
   const average = heads ? net / heads : 0;
+  $("#calc-weight-heads-hint").textContent = allTicketsHaveHeads
+    ? `Total automático: ${ticketsWithHeads} ticket/s con animales informados.`
+    : ticketsWithHeads
+      ? `Falta informar animales en ${state.weightTickets.length - ticketsWithHeads} ticket/s. Complete todos o ingrese el total manual.`
+      : "Puede cargar un total manual o informar los animales en cada ticket.";
   $("#calc-ticket-body").innerHTML = state.weightTickets.length
     ? state.weightTickets.map((ticket, index) => `
       <tr>
         <td>${index + 1}</td>
         <td>${plainNumberValue(ticket.kg)} kgs</td>
+        <td>${ticket.heads ? plainNumberValue(ticket.heads) : "-"}</td>
         <td>${escapeHtml(ticket.note || "-")}</td>
         <td><button type="button" class="small-button danger-button" data-calc-ticket-remove="${ticket.id}">Quitar</button></td>
       </tr>
     `).join("")
-    : `<tr><td colspan="4">Sin tickets cargados.</td></tr>`;
+    : `<tr><td colspan="5">Sin tickets cargados.</td></tr>`;
   $("#calc-weight-gross-total").textContent = `${plainNumberValue(gross)} kgs`;
+  $("#calc-weight-heads-total").textContent = heads ? plainNumberValue(heads) : "0";
   $("#calc-weight-net").textContent = `${plainNumberValue(net)} kgs`;
   $("#calc-weight-average").textContent = `${plainNumberValue(average)} kgs/cab`;
 }
 
 function addWeightTicket() {
   const kg = parseMoneyInput($("#calc-ticket-kg").value);
+  const heads = Math.max(Math.trunc(parseMoneyInput($("#calc-ticket-heads").value)), 0);
   if (!kg) return;
   state.weightTickets.push({
     id: `T-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     kg,
+    heads,
     note: $("#calc-ticket-note").value
   });
   $("#calc-ticket-kg").value = "";
+  $("#calc-ticket-heads").value = "";
   $("#calc-ticket-note").value = "";
   renderWeightCalculator();
 }
@@ -11965,11 +11987,13 @@ async function init() {
     $(selector).addEventListener("input", renderWeightCalculator);
   });
   $("#calc-ticket-add").addEventListener("click", addWeightTicket);
-  $("#calc-ticket-kg").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      addWeightTicket();
-    }
+  ["#calc-ticket-kg", "#calc-ticket-heads", "#calc-ticket-note"].forEach((selector) => {
+    $(selector).addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addWeightTicket();
+      }
+    });
   });
   $("#calc-ticket-clear").addEventListener("click", () => {
     state.weightTickets = [];
