@@ -370,7 +370,7 @@
           <div class="panel-head">
             <div>
               <h2>Resumen consolidado para comprador</h2>
-              <p class="subtle">Agrupa operaciones ya cargadas y controla kilos, precio comprador, liquidacion, IVA y efectivo sin modificar las planillas.</p>
+              <p class="subtle">Seleccione las operaciones y asigne la misma tropa para englobar varios vendedores en una única planilla provisoria del comprador.</p>
             </div>
             <div class="form-actions buyer-summary-filters">
               <label>Desde<input id="buyer-summary-from" type="date"></label>
@@ -378,6 +378,7 @@
               <label>Comprador<input id="buyer-summary-client" list="cc-client-list" autocomplete="off" placeholder="Buscar comprador"></label>
               <label>Presentacion
                 <select id="buyer-summary-mode">
+                  <option value="PROVISORIA">Planilla provisoria por tropa</option>
                   <option value="COMPLETO">Por tropa y consolidado</option>
                   <option value="TROPAS">Solamente por tropa</option>
                   <option value="TOTAL">Solamente consolidado</option>
