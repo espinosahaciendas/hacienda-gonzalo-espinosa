@@ -64,7 +64,7 @@ let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
 const TABLE_PAGE_SIZE = 25;
-const APP_BUILD = "20261126-planilla-provisoria-comprador-v34";
+const APP_BUILD = "20261126-resumen-solo-liquidacion-confirmada-v35";
 
 const currency = new Intl.NumberFormat("es-AR", {
   style: "currency",
@@ -5173,11 +5173,14 @@ function buyerSummaryMetrics(operation) {
     acc.gross += Number(line.importeComp || line.importeVend || 0);
     return acc;
   }, { heads: 0, kilos: 0, gross: 0 });
-  const liquidation = operation.liquidacion || operation.draftData?.liquidacion || {};
+  const liquidationConfirmed = operationSearchStatusInfo(operation).confirmed;
+  const liquidation = liquidationConfirmed
+    ? operation.draftData?.liquidacion || operation.liquidacion || {}
+    : {};
   const gross = Number(liquidation.brutoComp || lineTotals.gross || operation.total || 0);
-  const invoiced = Number(liquidation.importeFacturado || 0);
-  const iva = Number(liquidation.ivaComp || 0);
-  const cash = Number(liquidation.efectivoComp || 0);
+  const invoiced = liquidationConfirmed ? Number(liquidation.importeFacturado || 0) : 0;
+  const iva = liquidationConfirmed ? Number(liquidation.ivaComp || 0) : 0;
+  const cash = liquidationConfirmed ? Number(liquidation.efectivoComp || 0) : 0;
   const settled = invoiced + cash;
   const buyerTotal = settled + iva;
   return {
