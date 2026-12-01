@@ -2482,6 +2482,56 @@ class BackupDataSource {
     return { operation };
   }
 
+  async updateFacturacionParcial(operationId, lineId, input) {
+    const data = this.readData();
+    const operations = asArray(data.operations);
+    const operation = operations.find((item) => String(item.id) === String(operationId));
+    if (!operation) {
+      const error = new Error("No se encontro la operacion.");
+      error.statusCode = 404;
+      throw error;
+    }
+    if (!operation.draftData) operation.draftData = {};
+    const draftLines = asArray(operation.draftData.facturacionParcial);
+    const directLines = asArray(operation.facturacionParcial);
+    let lineIndex = draftLines.findIndex((line) => String(line.id) === String(lineId));
+    let targetLines = draftLines;
+    if (lineIndex < 0) {
+      lineIndex = directLines.findIndex((line) => String(line.id) === String(lineId));
+      targetLines = directLines;
+    }
+    if (lineIndex < 0) {
+      const error = new Error("No se encontro el parcial.");
+      error.statusCode = 404;
+      throw error;
+    }
+    const updatedLine = {
+      ...targetLines[lineIndex],
+      id: targetLines[lineIndex].id,
+      fecha: formatDateForDisplay(input.fecha),
+      vencimiento: formatDateForDisplay(input.vencimiento || input.fecha),
+      planVencimientos: normalizePartialText(input.planVencimientos),
+      comprobante: normalizeText(input.comprobante),
+      parteCuenta: normalizeKey(input.parteCuenta || "AMBAS"),
+      cantidad: parseMoney(input.cantidad),
+      importeBruto: parseMoney(input.importeBruto),
+      importeNeto: parseMoney(input.importeNeto),
+      iva: parseMoney(input.iva),
+      observaciones: normalizeText(input.observaciones)
+    };
+    if (!updatedLine.fecha || (!updatedLine.cantidad && !updatedLine.importeBruto && !updatedLine.importeNeto && !updatedLine.iva)) {
+      const error = new Error("Falta cargar fecha y al menos cantidad o importe.");
+      error.statusCode = 400;
+      throw error;
+    }
+    targetLines[lineIndex] = updatedLine;
+    if (targetLines === draftLines) operation.draftData.facturacionParcial = draftLines;
+    else operation.facturacionParcial = directLines;
+    data.operations = operations;
+    this.saveData(data);
+    return { operation, line: updatedLine };
+  }
+
   async saveLiquidacion(operationId, input) {
     const data = this.readData();
     const operations = asArray(data.operations);
@@ -3762,6 +3812,7 @@ class PostgresJsonDataSource extends BackupDataSource {
   async updateVentaLinea(operationId, lineId, input) { return this.withRemoteData(() => super.updateVentaLinea(operationId, lineId, input), true); }
   async deleteVentaLinea(operationId, lineId) { return this.withRemoteData(() => super.deleteVentaLinea(operationId, lineId), true); }
   async saveFacturacionParcial(operationId, input) { return this.withRemoteData(() => super.saveFacturacionParcial(operationId, input), true); }
+  async updateFacturacionParcial(operationId, lineId, input) { return this.withRemoteData(() => super.updateFacturacionParcial(operationId, lineId, input), true); }
   async deleteFacturacionParcial(operationId, lineId) { return this.withRemoteData(() => super.deleteFacturacionParcial(operationId, lineId), true); }
   async saveLiquidacion(operationId, input) { return this.withRemoteData(() => super.saveLiquidacion(operationId, input), true); }
   async getOperaciones() { return this.withRemoteData(() => super.getOperaciones()); }

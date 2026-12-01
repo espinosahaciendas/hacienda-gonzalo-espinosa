@@ -780,6 +780,18 @@ async function handleApi(req, res) {
   }
 
   const facturacionParcialItemMatch = parsed.pathname.match(/^\/api\/operaciones\/([^/]+)\/facturacion-parcial\/([^/]+)$/);
+  if (facturacionParcialItemMatch && req.method === "PUT") {
+    await assertOperationEditable(decodeURIComponent(facturacionParcialItemMatch[1]));
+    const body = await readBody(req);
+    sendJson(res, 200, {
+      item: await dataSource.updateFacturacionParcial(
+        decodeURIComponent(facturacionParcialItemMatch[1]),
+        decodeURIComponent(facturacionParcialItemMatch[2]),
+        body
+      )
+    });
+    return;
+  }
   if (facturacionParcialItemMatch && req.method === "DELETE") {
     await assertOperationEditable(decodeURIComponent(facturacionParcialItemMatch[1]));
     sendJson(res, 200, {
