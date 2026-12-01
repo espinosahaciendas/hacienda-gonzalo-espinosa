@@ -19,6 +19,7 @@ const state = {
   operationStep: "operation",
   reportMode: "auto",
   editingSaleLineId: "",
+  editingPartialBillingId: "",
   editingExternalMovementId: "",
   liquidationFacturadoTouched: false,
   liquidationCashProdTouched: false,
@@ -64,7 +65,7 @@ let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
 const TABLE_PAGE_SIZE = 25;
-const APP_BUILD = "20261127-resumen-tropa-kilos-v37";
+const APP_BUILD = "20261201-edicion-liquidacion-parcial-v38";
 const BUYER_PROVISIONAL_IVA_RATE = 0.105;
 
 const currency = new Intl.NumberFormat("es-AR", {
@@ -9667,7 +9668,7 @@ function renderPartialBilling() {
         <td>${moneyValue(line.importeNeto)}</td>
         <td>${moneyValue(line.iva)}</td>
         <td>${escapeHtml(line.observaciones || "-")}</td>
-        <td>${state.operationReadOnly ? '<span class="subtle">Solo lectura</span>' : `<button type="button" class="small-button danger-button" data-partial-delete="${escapeHtml(line.id)}">Eliminar</button>`}</td>
+        <td>${state.operationReadOnly ? '<span class="subtle">Solo lectura</span>' : `<div class="row-actions"><button type="button" class="small-button" data-partial-edit="${escapeHtml(line.id)}">Modificar</button><button type="button" class="small-button danger-button" data-partial-delete="${escapeHtml(line.id)}">Eliminar</button></div>`}</td>
       </tr>
     `).join("")
     : `<tr><td colspan="10">Sin facturacion parcial cargada.</td></tr>`;
@@ -10771,6 +10772,7 @@ async function refreshOperationForReport() {
 
 async function openSale(operationId, step = "sale") {
   showOperationWorkspace();
+  resetPartialBillingEditor();
   const response = await fetchJson(`/api/operaciones/${encodeURIComponent(operationId)}`);
   const operation = response.item;
   state.currentOperation = operation;
@@ -10855,6 +10857,7 @@ function resetOperationForm() {
   state.currentOperation = null;
   applyOperationReadOnlyMode(false);
   state.editingSaleLineId = "";
+  resetPartialBillingEditor();
   $("#sale-panel").hidden = true;
   $("#liquidation-panel").hidden = true;
   $("#report-panel").hidden = true;
@@ -11086,8 +11089,12 @@ async function savePartialBilling() {
   $("#partial-message").textContent = "Guardando parcial...";
   $("#partial-message").className = "form-message";
   try {
-    await fetchJson(`/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial`, {
-      method: "POST",
+    const editingId = state.editingPartialBillingId;
+    const path = editingId
+      ? `/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial/${encodeURIComponent(editingId)}`
+      : `/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial`;
+    await fetchJson(path, {
+      method: editingId ? "PUT" : "POST",
       body: JSON.stringify({
         fecha: $("#partial-date").value,
         vencimiento: $("#partial-due").value,
@@ -11101,20 +11108,55 @@ async function savePartialBilling() {
         observaciones: $("#partial-notes").value
       })
     });
+    resetPartialBillingEditor();
     await openSale(state.selectedOperationId, "sale");
-    $("#partial-receipt").value = "";
-    $("#partial-due-plan").value = "";
-    $("#partial-heads").value = "";
-    $("#partial-gross").value = "";
-    $("#partial-net").value = "";
-    $("#partial-iva").value = "";
-    $("#partial-notes").value = "";
-    $("#partial-message").textContent = "Parcial agregado. Si tiene impacto seleccionado, ya queda disponible en cuenta corriente.";
+    $("#partial-message").textContent = editingId
+      ? "Liquidacion parcial actualizada. La cuenta corriente conserva la misma linea con los nuevos datos."
+      : "Parcial agregado. Si tiene impacto seleccionado, ya queda disponible en cuenta corriente.";
     $("#partial-message").className = "form-message ok";
   } catch (error) {
     $("#partial-message").textContent = error.message;
     $("#partial-message").className = "form-message error";
   }
+}
+
+function editPartialBilling(lineId) {
+  if (!lineId || state.operationReadOnly) return;
+  const line = operationPartialBillingLines().find((item) => String(item.id) === String(lineId));
+  if (!line) {
+    $("#partial-message").textContent = "No se encontro la liquidacion parcial para modificar.";
+    $("#partial-message").className = "form-message error";
+    return;
+  }
+  state.editingPartialBillingId = String(line.id);
+  $("#partial-date").value = formatDateForInput(line.fecha);
+  $("#partial-due").value = formatDateForInput(line.vencimiento || line.fecha);
+  $("#partial-due-plan").value = line.planVencimientos || "";
+  $("#partial-receipt").value = line.comprobante || "";
+  $("#partial-party").value = line.parteCuenta || "AMBAS";
+  $("#partial-heads").value = line.cantidad || "";
+  setMoneyInput("#partial-gross", line.importeBruto || 0);
+  setMoneyInput("#partial-net", line.importeNeto || 0);
+  setMoneyInput("#partial-iva", line.iva || 0);
+  $("#partial-notes").value = line.observaciones || "";
+  $("#partial-save").textContent = "Guardar cambios";
+  $("#partial-cancel-edit").hidden = false;
+  $("#partial-message").textContent = "Modificando liquidacion parcial. Corrija solamente los datos necesarios y guarde los cambios.";
+  $("#partial-message").className = "form-message";
+  $("#partial-date").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function resetPartialBillingEditor() {
+  state.editingPartialBillingId = "";
+  $("#partial-receipt").value = "";
+  $("#partial-due-plan").value = "";
+  $("#partial-heads").value = "";
+  $("#partial-gross").value = "";
+  $("#partial-net").value = "";
+  $("#partial-iva").value = "";
+  $("#partial-notes").value = "";
+  $("#partial-save").textContent = "Agregar parcial";
+  $("#partial-cancel-edit").hidden = true;
 }
 
 async function deletePartialBilling(lineId) {
@@ -12718,12 +12760,22 @@ async function init() {
     if (deleteButton) deleteSaleLine(deleteButton.dataset.deleteSaleLine);
   });
   $("#partial-save").addEventListener("click", savePartialBilling);
+  $("#partial-cancel-edit").addEventListener("click", () => {
+    resetPartialBillingEditor();
+    $("#partial-message").textContent = "Edicion cancelada.";
+    $("#partial-message").className = "form-message";
+  });
   $("#partial-date").addEventListener("change", () => {
     if (!$("#partial-due").value) $("#partial-due").value = $("#partial-date").value;
   });
   $("#partial-body").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-partial-delete]");
-    if (button) deletePartialBilling(button.dataset.partialDelete);
+    const editButton = event.target.closest("[data-partial-edit]");
+    if (editButton) {
+      editPartialBilling(editButton.dataset.partialEdit);
+      return;
+    }
+    const deleteButton = event.target.closest("[data-partial-delete]");
+    if (deleteButton) deletePartialBilling(deleteButton.dataset.partialDelete);
   });
   $("#liquidation-form").addEventListener("submit", saveLiquidation);
   $("#liq-efectivo-prod").addEventListener("input", () => { state.liquidationCashProdTouched = true; });
