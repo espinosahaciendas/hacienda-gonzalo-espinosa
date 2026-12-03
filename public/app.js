@@ -6367,6 +6367,7 @@ function renderCuentaCorriente() {
   const originTypeFilter = normalizeSearch($("#cc-origin-type-filter")?.value || "");
   const duePanelRange = getCurrentAccountDuePanelRange();
   const words = query.split(" ").filter(Boolean);
+  renderCommissionCreditNotes(words);
   const exactClient = viewMode === "CLIENTE" ? getExactCurrentAccountClient(query) : "";
   const exactConsignee = viewMode === "CONSIGNATARIA" ? getExactCurrentAccountConsignee(query) : "";
   const exactCommissionist = viewMode === "COMISIONISTA" ? getExactCurrentAccountCommissionist(query) : "";
@@ -6592,6 +6593,72 @@ async function reloadCurrentAccount() {
   state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen"));
   renderMetrics();
   renderCuentaCorriente();
+}
+
+function renderCommissionCreditNotes(words) {
+  const panel = $("#cc-commission-credit-panel");
+  const invoices = words.length ? (state.cuenta.commissionInvoices || []).filter((invoice) =>
+    words.every((word) => normalizeSearch(invoice.cliente).includes(word))
+    && (invoice.admiteNotaCredito || invoice.notasCredito?.length)
+  ) : [];
+  panel.hidden = !invoices.length;
+  if (!invoices.some((invoice) => String(invoice.id) === $("#cc-commission-credit-invoice").value)) {
+    $("#cc-commission-credit-form").hidden = true;
+  }
+  $("#cc-commission-credit-body").innerHTML = invoices.map((invoice) => `
+    <tr>
+      <td>${escapeHtml(invoice.cliente)}</td>
+      <td>${escapeHtml(invoice.numero)}</td>
+      <td>${escapeHtml(invoice.fecha)}</td>
+      <td>${moneyValue(invoice.total)}</td>
+      <td>${invoice.notasCredito.length ? `<details><summary>${moneyValue(invoice.importeNotasCredito)}</summary>
+        ${invoice.notasCredito.map((note) => `<div>${escapeHtml(note.numero)} &middot; ${escapeHtml(note.fecha)} &middot; ${moneyValue(note.importeAplicado)}${note.importeAplicado !== note.importe ? ` (emitido: ${moneyValue(note.importe)})` : ""}</div>`).join("")}</details>` : "-"}</td>
+      <td>${invoice.importeOtrasImputaciones == null ? "-" : moneyValue(invoice.importeOtrasImputaciones)}</td>
+      <td><strong>${invoice.saldoPendiente == null ? "-" : moneyValue(invoice.saldoPendiente)}</strong></td>
+      <td>${state.usuario?.rol === "ADMIN" && invoice.saldoPendiente > 0 ? `<button type="button" class="small-button" data-commission-credit-invoice="${escapeHtml(invoice.id)}">Aplicar NC</button>` : ""}</td>
+    </tr>`).join("");
+}
+
+function openCommissionCreditNote(invoiceId) {
+  const invoice = (state.cuenta?.commissionInvoices || []).find((item) => String(item.id) === invoiceId);
+  if (!invoice?.saldoPendiente) return;
+  const form = $("#cc-commission-credit-form");
+  form.reset();
+  $("#cc-commission-credit-invoice").value = invoiceId;
+  $("#cc-commission-credit-title").textContent = `Nota de credito para factura ${invoice.numero}`;
+  $("#cc-commission-credit-date").value = formatDateForInput(new Date());
+  $("#cc-commission-credit-message").textContent = "";
+  form.hidden = false;
+  $("#cc-commission-credit-number").focus();
+}
+
+async function saveCommissionCreditNote(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector("button[type='submit']");
+  const message = $("#cc-commission-credit-message");
+  const invoiceId = $("#cc-commission-credit-invoice").value;
+  if (submit.disabled || !invoiceId) return;
+  submit.disabled = true;
+  try {
+    await fetchJson(`/api/comisiones/facturas/${encodeURIComponent(invoiceId)}/notas-credito`, {
+      method: "POST",
+      body: JSON.stringify({
+        numero: $("#cc-commission-credit-number").value,
+        fecha: $("#cc-commission-credit-date").value,
+        importe: parseMoneyInput($("#cc-commission-credit-amount").value)
+      })
+    });
+    form.hidden = true;
+    await reloadCurrentAccount();
+    message.textContent = "Nota de credito aplicada a la factura.";
+    message.className = "form-message ok";
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 function openCurrentAccountPanel(panelId) {
@@ -12162,6 +12229,15 @@ async function init() {
   $("#cc-due-date-from").addEventListener("change", renderCuentaCorriente);
   $("#cc-due-date-to").addEventListener("change", renderCuentaCorriente);
   $("#cc-commission-invoice-save")?.addEventListener("click", generateClientCommissionInvoice);
+  $("#cc-commission-credit-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-commission-credit-invoice]");
+    if (button) openCommissionCreditNote(button.dataset.commissionCreditInvoice);
+  });
+  $("#cc-commission-credit-form").addEventListener("submit", saveCommissionCreditNote);
+  $("#cc-commission-credit-cancel").addEventListener("click", () => {
+    $("#cc-commission-credit-form").hidden = true;
+    $("#cc-commission-credit-message").textContent = "";
+  });
   $("#cc-commission-invoice-body")?.addEventListener("change", (event) => {
     if (event.target.closest("[data-cc-commission-invoice-row]")) refreshClientCommissionInvoiceSummary();
   });

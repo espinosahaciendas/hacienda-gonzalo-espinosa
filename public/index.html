@@ -2402,6 +2402,29 @@
             <div class="form-actions"><button type="button" class="primary-button" id="cc-commission-invoice-save">Registrar factura de comisiones</button></div>
             <p class="form-message" id="cc-commission-invoice-message"></p>
           </div>
+          <section class="cc-subpanel" id="cc-commission-credit-panel" hidden>
+            <div class="panel-head"><h3>Facturas de comisiones emitidas</h3></div>
+            <div class="table-wrap compact-table">
+              <table>
+                <thead><tr><th>Cliente</th><th>Factura</th><th>Fecha</th><th>Importe original</th><th>Notas de credito</th><th>Otras imputaciones</th><th>Saldo pendiente</th><th>Acciones</th></tr></thead>
+                <tbody id="cc-commission-credit-body"></tbody>
+              </table>
+            </div>
+            <form id="cc-commission-credit-form" hidden>
+              <h4 id="cc-commission-credit-title"></h4>
+              <input type="hidden" id="cc-commission-credit-invoice">
+              <div class="form-grid">
+                <label>Numero de NC<input id="cc-commission-credit-number" required></label>
+                <label>Fecha de NC<input id="cc-commission-credit-date" type="date" required></label>
+                <label>Importe de NC<input id="cc-commission-credit-amount" class="money-input" inputmode="decimal" required></label>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="ghost-button" id="cc-commission-credit-cancel">Cancelar</button>
+                <button type="submit" class="primary-button">Aplicar nota de credito</button>
+              </div>
+            </form>
+            <p class="form-message" role="status" id="cc-commission-credit-message"></p>
+          </section>
           <div class="table-wrap compact-table">
             <table>
               <thead>
