@@ -833,6 +833,14 @@ async function handleApi(req, res) {
     return;
   }
 
+  const commissionCreditNoteMatch = parsed.pathname.match(/^\/api\/comisiones\/facturas\/([^/]+)\/notas-credito$/);
+  if (commissionCreditNoteMatch && req.method === "POST") {
+    const body = await readBody(req);
+    const item = await dataSource.saveCommissionCreditNote(decodeURIComponent(commissionCreditNoteMatch[1]), body);
+    sendJson(res, 201, { item });
+    return;
+  }
+
   if (parsed.pathname === "/api/caja-diaria") {
     if (req.method === "GET") {
       sendJson(res, 200, await dataSource.getCajaDiaria());

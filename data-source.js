@@ -1120,7 +1120,62 @@ function buildAccountData(data) {
         remaining -= amount;
       });
     });
+  const movementsById = new Map(movements.map((movement) => [String(movement.id), movement]));
+  const commissionInvoices = asArray(data.commissionInvoices).filter((invoice) => !invoice.anulado).map((invoice) => {
+    const items = new Map();
+    let eligible = Boolean(asArray(invoice.movimientos).length);
+    for (const item of asArray(invoice.movimientos)) {
+      const id = String(item.movementId || item.id || "");
+      const movement = movementsById.get(id);
+      const originalCents = Math.round(parseMoney(item.importe) * 100);
+      if (!movement || movement.importe <= 0 || originalCents <= 0 || normalizeKey(movement.cliente) !== normalizeKey(invoice.cliente)
+        || items.has(id) || commissionInvoiceByMovement.get(id)?.id !== invoice.id) {
+        eligible = false;
+        continue;
+      }
+      items.set(id, Math.min(originalCents,
+        Math.max(0, Math.round((movement.importe - (allocations.get(id) || 0)) * 100))));
+    }
+    const original = Math.round(parseMoney(invoice.total) * 100);
+    let pending = eligible ? Math.min(original, [...items.values()].reduce((sum, amount) => sum + amount, 0)) : 0;
+    const otherApplied = eligible ? (original - pending) / 100 : null;
+    let creditCents = 0;
+    const creditNotes = asArray(invoice.notasCredito).map((note) => {
+      let remaining = Math.min(pending, Math.round(parseMoney(note.importe) * 100));
+      let applied = 0;
+      for (const [id, available] of items) {
+        const cents = Math.min(available, remaining);
+        if (cents <= 0) continue;
+        items.set(id, available - cents);
+        allocations.set(id, (allocations.get(id) || 0) + cents / 100);
+        applied += cents;
+        remaining -= cents;
+        if (!remaining) break;
+      }
+      pending -= applied;
+      creditCents += applied;
+      if (applied) {
+        pushMovement(movements, {
+          id: note.id, cliente: invoice.cliente, fecha: note.fecha,
+          origen: "NOTA_CREDITO_COMISION", concepto: `Nota de credito - Factura ${invoice.numero}`,
+          comprobante: note.numero, importe: -applied / 100, estado: "IMPUTADO"
+        });
+      }
+      return { ...note, importeAplicado: applied / 100 };
+    });
+    return {
+      ...invoice, notasCredito: creditNotes, admiteNotaCredito: eligible,
+      importeOtrasImputaciones: otherApplied,
+      importeNotasCredito: creditCents / 100,
+      saldoPendiente: eligible ? pending / 100 : null
+    };
+  });
   movements.forEach((movement) => {
+    if (movement.origen === "NOTA_CREDITO_COMISION") {
+      movement.importeImputado = Math.abs(movement.importe);
+      movement.importePendiente = 0;
+      return;
+    }
     const imputed = Math.min(Math.abs(movement.importe), allocations.get(String(movement.id)) || 0);
     movement.importeImputado = imputed;
     movement.importePendiente = Math.max(Math.abs(movement.importe) - imputed, 0);
@@ -1196,7 +1251,7 @@ function buildAccountData(data) {
     })
   }));
 
-  return { movimientos: movements, clientes, vencimientos, pagos };
+  return { movimientos: movements, clientes, vencimientos, pagos, commissionInvoices };
 }
 
 function roundCommercial(value) {
@@ -2715,7 +2770,7 @@ class BackupDataSource {
       movimientos: cuenta.movimientos,
       vencimientos: cuenta.vencimientos,
       pagos: cuenta.pagos,
-      commissionInvoices: asArray(data.commissionInvoices).filter((invoice) => !invoice.anulado)
+      commissionInvoices: cuenta.commissionInvoices
     };
   }
 
@@ -2788,6 +2843,35 @@ class BackupDataSource {
     data.commissionInvoices.push(saved);
     this.saveData(data);
     return saved;
+  }
+
+  async saveCommissionCreditNote(invoiceId, input) {
+    const data = this.readData();
+    const invoices = asArray(data.commissionInvoices);
+    const invoice = invoices.find((item) => String(item.id) === String(invoiceId) && !item.anulado);
+    if (!invoice) throw Object.assign(new Error("No se encontro la factura de comisiones."), { statusCode: 404 });
+    const numero = normalizeText(input.numero);
+    const fecha = formatDateForDisplay(input.fecha);
+    const importe = Math.round(parseMoney(input.importe) * 100) / 100;
+    if (!numero || !fecha || formatDateLocal(parseDateLoose(fecha)) !== fecha || !(importe > 0)) {
+      throw Object.assign(new Error("Ingrese numero, fecha valida e importe positivo de la nota de credito."), { statusCode: 400 });
+    }
+    const invoiceDate = parseDateLoose(invoice.fecha);
+    if (invoiceDate && parseDateLoose(fecha) < invoiceDate) {
+      throw Object.assign(new Error("La nota de credito no puede tener fecha anterior a la factura."), { statusCode: 400 });
+    }
+    const noteKey = (value) => normalizeKey(value).replace(/[^A-Z0-9]/g, "");
+    if (!noteKey(numero) || invoices.some((item) => asArray(item.notasCredito).some((note) => noteKey(note.numero) === noteKey(numero)))) {
+      throw Object.assign(new Error("El numero de nota de credito no es valido o ya fue registrado."), { statusCode: 409 });
+    }
+    const balance = buildAccountData(data).commissionInvoices.find((item) => item.id === invoice.id);
+    if (!balance?.admiteNotaCredito || importe > balance.saldoPendiente) {
+      throw Object.assign(new Error("La factura no admite la nota de credito o el importe supera su saldo pendiente."), { statusCode: 409 });
+    }
+    const note = { id: `NC-COM-${crypto.randomUUID()}`, numero, fecha, importe };
+    invoice.notasCredito = [...asArray(invoice.notasCredito), note];
+    this.saveData(data);
+    return note;
   }
 
   normalizeFieldContract(input = {}) {
@@ -3547,6 +3631,27 @@ class BackupDataSource {
     }
     let importeFinal = importe;
     let importeFirmadoFinal = input.importeFirmado !== undefined && input.importeFirmado !== "" ? parseMoney(input.importeFirmado) : undefined;
+    const creditedInvoices = asArray(data.commissionInvoices).filter((invoice) => !invoice.anulado && asArray(invoice.notasCredito).length);
+    if (creditedInvoices.length && imputacionesInput.length) {
+      const affectedIds = new Set(creditedInvoices.flatMap((invoice) => [
+        ...asArray(invoice.movimientos).map((item) => String(item.movementId || item.id)),
+        ...invoice.notasCredito.map((note) => String(note.id))
+      ]));
+      const requested = new Map();
+      for (const item of imputacionesInput) {
+        if (!affectedIds.has(item.movementId)) continue;
+        requested.set(item.movementId, (requested.get(item.movementId) || 0) + Math.round(item.importe * 100));
+      }
+      if (requested.size) {
+        const current = new Map(buildAccountData(data).movimientos.map((item) => [String(item.id), item]));
+        for (const [id, cents] of requested) {
+          const movement = current.get(id);
+          if (!movement || cents <= 0 || cents > Math.round(movement.importePendiente * 100)) {
+            throw Object.assign(new Error("La imputacion supera el saldo disponible luego de la nota de credito. Actualice la cuenta corriente."), { statusCode: 409 });
+          }
+        }
+      }
+    }
     if (tipo === "COMPENSACION" && imputacionesInput.length) {
       const cuentaActual = buildAccountData(data);
       const movements = asArray(cuentaActual.movimientos);
@@ -3819,6 +3924,7 @@ class PostgresJsonDataSource extends BackupDataSource {
   async getComisionistaOperaciones(filters) { return this.withRemoteData(() => super.getComisionistaOperaciones(filters)); }
   async getCuentaCorrienteResumen() { return this.withRemoteData(() => super.getCuentaCorrienteResumen()); }
   async saveCommissionInvoice(input) { return this.withRemoteData(() => super.saveCommissionInvoice(input), true); }
+  async saveCommissionCreditNote(invoiceId, input) { return this.withRemoteData(() => super.saveCommissionCreditNote(invoiceId, input), true); }
   async getFieldContracts() { return this.withRemoteData(() => super.getFieldContracts()); }
   async saveFieldContract(input) { return this.withRemoteData(() => super.saveFieldContract(input), true); }
   async deleteFieldContract(itemId) { return this.withRemoteData(() => super.deleteFieldContract(itemId), true); }
