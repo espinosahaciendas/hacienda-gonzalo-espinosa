@@ -3013,6 +3013,7 @@ class BackupDataSource {
     const importeCuota = cuotas ? totalPesos / cuotas : totalPesos;
     return {
       id: normalizeText(input.id) || `ARR-${Date.now()}`,
+      contratoId: normalizeText(input.contratoId),
       contrato: normalizeText(input.contrato),
       cliente: normalizeText(input.cliente),
       arrendatario: normalizeText(input.arrendatario),
@@ -3021,6 +3022,7 @@ class BackupDataSource {
       periodoDesde: input.periodoDesde ? fieldDate(input.periodoDesde) : "",
       periodoHasta: input.periodoHasta ? fieldDate(input.periodoHasta) : "",
       vencimiento: input.vencimiento ? fieldDate(input.vencimiento) : "",
+      vencimientoAgenda: input.vencimientoAgenda ? fieldDate(input.vencimientoAgenda) : "",
       proximoVencimiento: input.proximoVencimiento ? fieldDate(input.proximoVencimiento) : "",
       cuotaManualId: normalizeText(input.cuotaManualId),
       cuotaManual: input.cuotaManual ? {
