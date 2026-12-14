@@ -37,6 +37,7 @@ const state = {
   fieldQuoteRows: [],
   editingFieldQuoteId: "",
   fieldLeasePaymentRows: [],
+  fieldLeaseAgendaDue: null,
   fieldLeaseAdjustmentRows: [],
   fieldLeaseProductQuoteRows: [],
   fieldLeaseLineQuoteRows: [],
@@ -2106,6 +2107,9 @@ function useFieldContractInCalculation(item = currentFieldContractForCalculation
     setFieldContractMessage("Seleccione un contrato guardado o complete los datos del contrato para usarlo en el calculo.", "error");
     return;
   }
+  const savedLease = (state.fieldLeases || []).find((lease) => lease.id === $("#field-lease-id")?.value);
+  if (savedLease && !fieldLeaseContractMatchesDue(savedLease, { contract: item })) resetFieldLeaseForm();
+  if (!$("#field-lease-id")?.value) state.fieldLeaseAgendaDue = null;
   state.activeFieldContract = item;
   if (item.id) fillFieldContractForm(item);
   state.activeFieldContract = fieldContractPayload();
@@ -2251,6 +2255,9 @@ function fieldLeaseCurrentInput() {
   const contract = applyFieldLeaseLineQuoteOverrides(rawContract, lineQuotes);
   const frequency = contract.frecuencia || "MENSUAL";
   const selectedInstallment = selectedFieldLeaseInstallment(contract);
+  const agendaDue = state.fieldLeaseAgendaDue;
+  const agendaMatches = agendaDue && agendaDue.contractId === String(rawContract.id || "")
+    && agendaDue.installmentId === String(selectedInstallment?.id || "");
   const frequencyDivisor = selectedInstallment ? 1 : fieldLeaseFrequencyDivisor(frequency);
   const billedAnnual = calculateFieldContractComponent(contract, "FACTURADO", priceInPesos, unit);
   const cashAnnual = calculateFieldContractComponent(contract, "EFECTIVO", priceInPesos, unit);
@@ -2276,6 +2283,7 @@ function fieldLeaseCurrentInput() {
     periodoDesde: $("#field-lease-from")?.value || "",
     periodoHasta: $("#field-lease-to")?.value || "",
     vencimiento: selectedInstallment?.vencimiento || $("#field-lease-due-date")?.value || "",
+    vencimientoAgenda: agendaMatches ? agendaDue.date : "",
     proximoVencimiento: $("#field-lease-next-due")?.value || "",
     cuotaManualId: selectedInstallment?.id || "",
     cuotaManual: selectedInstallment || null,
@@ -3063,6 +3071,7 @@ function fieldLeaseMissingRuleMessage(payload) {
 
 function resetFieldLeaseForm() {
   $("#field-lease-form")?.reset();
+  state.fieldLeaseAgendaDue = null;
   if ($("#field-lease-id")) $("#field-lease-id").value = "";
   const today = new Date().toISOString().slice(0, 10);
   $("#field-lease-date").value = today;
@@ -3762,6 +3771,7 @@ function renderFieldLeases() {
   $("#field-lease-body").innerHTML = rows.length
     ? rows.map((item) => `<tr>
         <td>${escapeHtml(item.fecha || "-")}</td>
+        <td>${escapeHtml(item.vencimientoAgenda || item.vencimiento || "-")}</td>
         <td>${escapeHtml(item.cliente || "-")}</td>
         <td>${escapeHtml(item.campo || "-")}</td>
         <td>${escapeHtml(item.cereal || "-")}</td>
@@ -3770,7 +3780,7 @@ function renderFieldLeases() {
         <td>${moneyValue(fieldLeaseHistoryAppliedAmount(item))}</td>
         <td><button type="button" class="small-button" data-field-lease-open="${escapeHtml(item.id)}">Abrir</button> <button type="button" class="small-button" data-field-lease-print="${escapeHtml(item.id)}" data-field-lease-audience="GENERAL">Reporte</button> <button type="button" class="small-button" data-field-lease-receipt="${escapeHtml(item.id)}" data-field-lease-receipt-role="ARRENDADOR">Recibo arr.</button> <button type="button" class="small-button" data-field-lease-receipt="${escapeHtml(item.id)}" data-field-lease-receipt-role="ARRENDATARIO">Recibo arrendat.</button> <button type="button" class="small-button danger-button" data-field-lease-delete="${escapeHtml(item.id)}">Eliminar</button></td>
       </tr>${fieldLeaseHistoryPartyReceiptRow(item)}`).join("")
-    : `<tr><td colspan="8">Sin calculos de arrendamiento cargados.</td></tr>`;
+    : `<tr><td colspan="9">Sin calculos de arrendamiento cargados.</td></tr>`;
   updateFieldLeasePreview();
 }
 
@@ -3779,7 +3789,7 @@ function fieldLeaseHistoryPartyReceiptRow(item = {}) {
   const landlords = rows.filter((row) => String(row.tipo || "").toUpperCase() === "ARRENDADOR" && row.nombre);
   if (landlords.length <= 1) return "";
   const buttons = landlords.map((row) => `<button type="button" class="small-button" data-field-lease-party-receipt="${escapeHtml(item.id)}" data-field-party-key="${escapeHtml(fieldLeasePartyRowKey(row))}">Recibo ${escapeHtml(row.nombre)}</button>`).join(" ");
-  return `<tr class="cc-detail-row"><td colspan="8"><strong>Recibos individuales arrendador:</strong> ${buttons}</td></tr>`;
+  return `<tr class="cc-detail-row"><td colspan="9"><strong>Recibos individuales arrendador:</strong> ${buttons}</td></tr>`;
 }
 
 function fieldDateValue(value) {
@@ -3994,7 +4004,7 @@ function fieldContractDueRows(contract = {}) {
 
 function fieldLeaseContractMatchesDue(lease = {}, due = {}) {
   const contract = due.contract || {};
-  if (contract.id && lease.contratoId && String(contract.id) === String(lease.contratoId)) return true;
+  if (contract.id && lease.contratoId) return String(contract.id) === String(lease.contratoId);
   const sameContract = normalizeSearch(lease.contrato || "") && normalizeSearch(lease.contrato || "") === normalizeSearch(contract.nombre || "");
   const sameFarm = normalizeSearch(lease.campo || "") && normalizeSearch(lease.campo || "") === normalizeSearch(contract.campo || "");
   const sameOwner = normalizeSearch(lease.cliente || "") && normalizeSearch(lease.cliente || "") === normalizeSearch(contract.arrendador || "");
@@ -4004,7 +4014,7 @@ function fieldLeaseContractMatchesDue(lease = {}, due = {}) {
 
 function fieldLeaseDueMatchScore(lease = {}, due = {}) {
   const contract = due.contract || {};
-  const leaseDue = formatDateForInput(lease.vencimiento);
+  const leaseDue = formatDateForInput(nextFieldBusinessDay(lease.vencimientoAgenda || lease.vencimiento));
   const dueDate = formatDateForInput(due.dueDate);
   const dueInstallmentId = String(due.cuotaManualId || "");
   const leaseInstallmentId = String(lease.cuotaManualId || "");
@@ -4151,7 +4161,15 @@ function openFieldDueCalculation(contractId = "", dueDate = "", installmentId = 
     $("#field-due-message").className = "form-message error";
     return;
   }
+  const due = { contract, dueDate, cuotaManualId: installmentId };
+  const existing = findFieldLeaseForDue(due);
+  if (existing) {
+    fillFieldLeaseForm(existing, due);
+    return;
+  }
+  resetFieldLeaseForm();
   useFieldContractInCalculation(contract);
+  state.fieldLeaseAgendaDue = { contractId: String(contractId), date: formatDateForInput(dueDate), installmentId: String(installmentId) };
   if ($("#field-lease-id")) $("#field-lease-id").value = "";
   state.fieldLeasePaymentRows = [];
   state.fieldLeaseAdjustmentRows = [];
@@ -4184,10 +4202,15 @@ function findFieldContractForLease(item = {}) {
   )) || null;
 }
 
-function fillFieldLeaseForm(item) {
+function fillFieldLeaseForm(item, due = null) {
   if (!item) return;
   clearFieldQuoteInputs();
   const relatedContract = findFieldContractForLease(item);
+  state.fieldLeaseAgendaDue = (due || item.vencimientoAgenda) ? {
+    contractId: String(due?.contract?.id || item.contratoId || relatedContract?.id || ""),
+    date: formatDateForInput(due?.dueDate || item.vencimientoAgenda),
+    installmentId: String(due?.cuotaManualId || item.cuotaManualId || "")
+  } : null;
   if (relatedContract) {
     fillFieldContractForm(relatedContract);
   } else {
@@ -4251,6 +4274,9 @@ function fillFieldLeaseForm(item) {
 
 async function saveFieldLease(event) {
   event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type='submit']");
+  if (submit.disabled) return;
+  submit.disabled = true;
   try {
     updateFieldLeasePreview();
     const payload = fieldLeaseCurrentInput();
@@ -4274,6 +4300,8 @@ async function saveFieldLease(event) {
     setFieldLeaseMessage("Calculo guardado correctamente.", "ok");
   } catch (error) {
     setFieldLeaseMessage(error.message, "error");
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -12615,7 +12643,7 @@ async function init() {
     const calcButton = event.target.closest("[data-field-due-calc]");
     if (openButton) {
       const item = (state.fieldLeases || []).find((row) => String(row.id) === String(openButton.dataset.fieldDueOpen));
-      if (item) fillFieldLeaseForm(item);
+      if (item) fillFieldLeaseForm(item, fieldDueAgendaRows().find((row) => row.lease?.id === item.id));
     }
     if (calcButton) {
       openFieldDueCalculation(
