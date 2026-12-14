@@ -3023,6 +3023,7 @@ class BackupDataSource {
       periodoHasta: input.periodoHasta ? fieldDate(input.periodoHasta) : "",
       vencimiento: input.vencimiento ? fieldDate(input.vencimiento) : "",
       vencimientoAgenda: input.vencimientoAgenda ? fieldDate(input.vencimientoAgenda) : "",
+      cuotaManualIdAgenda: normalizeText(input.cuotaManualIdAgenda),
       proximoVencimiento: input.proximoVencimiento ? fieldDate(input.proximoVencimiento) : "",
       cuotaManualId: normalizeText(input.cuotaManualId),
       cuotaManual: input.cuotaManual ? {
@@ -3163,6 +3164,18 @@ class BackupDataSource {
       creadoEn: input.creadoEn || new Date().toISOString()
     };
     const index = items.findIndex((item) => String(item.id) === String(saved.id));
+    const previous = items[index];
+    if (previous?.vencimientoAgenda) {
+      saved.contratoId = previous.contratoId;
+      saved.vencimientoAgenda = previous.vencimientoAgenda;
+      saved.cuotaManualIdAgenda = normalizeText(previous.cuotaManualIdAgenda || previous.cuotaManualId);
+    }
+    if (!previous?.vencimientoAgenda && saved.contratoId && saved.vencimientoAgenda && items.some((item, position) => position !== index
+      && String(item.contratoId) === saved.contratoId
+      && formatDateForDisplay(item.vencimientoAgenda) === formatDateForDisplay(saved.vencimientoAgenda)
+      && normalizeText(item.cuotaManualIdAgenda || item.cuotaManualId) === saved.cuotaManualIdAgenda)) {
+      throw Object.assign(new Error("La cuota ya tiene un calculo guardado. Abra el existente desde Vencimientos."), { statusCode: 409 });
+    }
     if (index >= 0) items[index] = { ...items[index], ...saved, creadoEn: items[index].creadoEn || saved.creadoEn };
     else items.unshift(saved);
     data.fieldLeases = items;
