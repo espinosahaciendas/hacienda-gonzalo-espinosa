@@ -503,6 +503,8 @@
           <button type="button" data-fields-tab="recibos">Recibos y pagos</button>
           <button type="button" data-fields-tab="vencimientos">Vencimientos</button>
           <button type="button" data-fields-tab="historial">Historial</button>
+          <button type="button" data-fields-tab="resumen">Resumen por parte</button>
+          <button type="button" data-fields-tab="cretal">CRETAL</button>
         </div>
         <div class="fields-tab-panel" data-fields-tab-panel="nuevo">
         <div class="panel">
@@ -1196,6 +1198,56 @@
             </table>
           </div>
         </div>
+        </div>
+        <div class="fields-tab-panel" data-fields-tab-panel="resumen">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>Resumen de arrendamientos</h2>
+              <button type="button" class="ghost-button" id="field-summary-print" disabled>Imprimir / PDF</button>
+            </div>
+            <div class="form-grid">
+              <label>Ver por<select id="field-summary-role"><option value="ARRENDATARIO">Arrendatario</option><option value="ARRENDADOR">Arrendador</option></select></label>
+              <label>Persona<select id="field-summary-party"></select></label>
+              <label>Campo<select id="field-summary-farm"></select></label>
+              <label>Mes del trimestre<input type="month" id="field-summary-month"></label>
+            </div>
+            <div id="field-summary-detail"></div>
+            <p class="form-message" id="field-summary-message"></p>
+          </section>
+        </div>
+        <div class="fields-tab-panel" data-fields-tab-panel="cretal">
+          <section class="panel">
+            <h2>Reintegro pago CRETAL</h2>
+            <form id="field-cretal-form">
+              <div class="form-grid">
+                <label>Campo<select id="field-cretal-farm" required></select></label>
+                <label>Pagado por (50%)<select id="field-cretal-owner" required></select></label>
+                <label>Arrendatario 1 (25%)<select id="field-cretal-tenant-a" required></select></label>
+                <label>Arrendatario 2 (25%)<select id="field-cretal-tenant-b" required></select></label>
+                <label>Mes facturado<input type="month" id="field-cretal-month" required></label>
+                <label>Fecha de pago de la factura<input type="date" id="field-cretal-date" required></label>
+                <label>Comprobante<input id="field-cretal-reference" required></label>
+                <label>Importe total<input id="field-cretal-amount" class="money-input" inputmode="decimal" required></label>
+              </div>
+              <div class="form-actions"><button type="submit" class="primary-button">Guardar factura CRETAL</button></div>
+            </form>
+            <div class="table-wrap compact-table">
+              <table><thead><tr><th>Mes / Comprobante</th><th>Campo</th><th>Pago original</th><th>Parte propia</th><th>Reintegros</th></tr></thead><tbody id="field-cretal-body"></tbody></table>
+            </div>
+            <form id="field-cretal-payment-form" hidden>
+              <h3 id="field-cretal-payment-title">Registrar reintegro</h3>
+              <div class="form-grid">
+                <label>Fecha<input type="date" id="field-cretal-payment-date" required></label>
+                <label>Importe<input id="field-cretal-payment-amount" class="money-input" inputmode="decimal" required></label>
+                <label>Referencia<input id="field-cretal-payment-reference"></label>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="ghost-button" id="field-cretal-payment-cancel">Cancelar</button>
+                <button type="submit" class="primary-button">Guardar reintegro</button>
+              </div>
+            </form>
+            <p class="form-message" id="field-cretal-message" role="status"></p>
+          </section>
         </div>
         <div class="fields-tab-panel" data-fields-tab-panel="recibos">
           <div class="panel">
@@ -2953,7 +3005,7 @@
       </section>
     </main>
 
-  <script src="/app.js?v=20261118-resumen-comprador-v31"></script>
+  <script src="/app.js?v=20261216-campos-cretal"></script>
   </body>
 </html>
 

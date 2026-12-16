@@ -7,6 +7,8 @@ const state = {
   documentos: [],
   fieldContracts: [],
   fieldLeases: [],
+  fieldCretalBills: [],
+  fieldCretalPayment: null,
   vista: "tablero",
   selectedClientId: "",
   editingRenspa: "",
@@ -222,6 +224,7 @@ function showFieldsTab(tab = "contratos") {
       node.className = "form-message error";
     });
   }
+  if (target === "resumen" || target === "cretal") refreshFieldConsolidated(target);
 }
 
 function preferredInitialView() {
@@ -350,6 +353,228 @@ async function loadFieldModuleData(force = false) {
   renderFieldContracts();
   renderFieldLeases();
   renderFieldDueAgenda();
+}
+
+async function refreshFieldConsolidated(tab) {
+  const message = $(tab === "resumen" ? "#field-summary-message" : "#field-cretal-message");
+  try {
+    await loadFieldModuleData();
+    state.fieldCretalBills = (await fetchJson("/api/campos/cretal")).items || [];
+    message.textContent = "";
+    renderFieldConsolidated();
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  }
+}
+
+function fieldOptions(selector, values, placeholder) {
+  const select = $(selector);
+  const previous = select.value;
+  const options = [...new Map(values.filter(Boolean).map((value) => [normalizeSearch(value), value])).values()]
+    .sort((a, b) => a.localeCompare(b, "es"));
+  select.replaceChildren(new Option(placeholder, ""), ...options.map((value) => new Option(value, value)));
+  if (options.includes(previous)) select.value = previous;
+}
+
+function fieldCretalParties() {
+  const farm = normalizeSearch($("#field-cretal-farm").value);
+  const owner = normalizeSearch($("#field-cretal-owner").value);
+  const groups = state.fieldContracts.filter((item) => farm && normalizeSearch(item.campo) === farm)
+    .map(fieldContractPartyRowsFromContract);
+  fieldOptions("#field-cretal-owner", groups.flat().filter((row) => row.tipo === "ARRENDADOR").map((row) => row.nombre), "Seleccione");
+  const tenants = groups.filter((rows) => owner && rows.some((row) => row.tipo === "ARRENDADOR" && normalizeSearch(row.nombre) === owner))
+    .flat().filter((row) => row.tipo === "ARRENDATARIO").map((row) => row.nombre);
+  fieldOptions("#field-cretal-tenant-a", tenants, "Seleccione");
+  fieldOptions("#field-cretal-tenant-b", tenants, "Seleccione");
+}
+
+function fieldSummaryQuarter(value) {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const quarter = Math.ceil(Number(match[2]) / 3);
+  return {
+    from: dateToInputValue(new Date(year, (quarter - 1) * 3, 1)),
+    to: dateToInputValue(new Date(year, quarter * 3, 0)),
+    label: `Trimestre ${quarter} / ${year}`
+  };
+}
+
+function fieldSummaryContractRows(agenda, role, person, farm, quarter) {
+  const roleOpposite = role === "ARRENDADOR" ? "ARRENDATARIO" : "ARRENDADOR";
+  return agenda.flatMap((due) => {
+    const { contract, lease } = due;
+    if (due.dueDate < quarter.from || due.dueDate > quarter.to
+      || (farm && normalizeSearch(contract.campo) !== farm)) return [];
+    const parties = fieldContractPartyRowsFromContract(contract);
+    const roleParties = parties.filter((row) => row.tipo === role && row.nombre);
+    if (!roleParties.some((row) => normalizeSearch(row.nombre) === person)) return [];
+    const counterpart = parties.filter((row) => row.tipo === roleOpposite).map((row) => row.nombre).filter(Boolean).join(" / ");
+    const base = Number(lease?.totalPesos || 0);
+    const distribution = (lease?.distribucionPartes || []).filter((row) => row.tipo === role && normalizeSearch(row.nombre) === person);
+    const amount = !lease ? null : distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.totalCuota || 0), 0)
+      : roleParties.length === 1 ? base : null;
+    const paymentRows = (lease?.pagos || []).filter((payment) => isFieldLeaseSettledPayment(payment)
+      && !isFieldLeaseCommissionPayment(payment) && fieldLeasePaymentAppliesToParty(payment, role));
+    const ambiguous = roleParties.length > 1 && paymentRows.some((payment) => !payment.partyKey);
+    const partyKeys = new Set(roleParties.filter((row) => normalizeSearch(row.nombre) === person).map(fieldLeasePartyRowKey));
+    const paid = amount == null || ambiguous ? null : paymentRows
+      .filter((payment) => roleParties.length === 1 || partyKeys.has(payment.partyKey))
+      .reduce((sum, payment) => sum + Number(payment.importe || 0), 0);
+    const products = [lease?.facturadoDetalle, lease?.efectivoDetalle].flatMap((part) => part?.lineas?.length ? part.lineas : part ? [part] : []);
+    const bases = [...new Set((products.length ? products.map((part) => part.base) : [contract.facturadoBase, contract.efectivoBase])
+      .filter((part) => part && /CARNE|SOJA|MAIZ|TRIGO|CEREAL/.test(part)))].map(fieldContractProductLabel);
+    return [{
+      date: due.dueDate, farm: contract.campo, concept: "Alquiler",
+      detail: `${fieldContractLabel(contract)}${due.cuotaNumero ? ` | Cuota ${due.cuotaNumero}` : ""}${bases.length ? ` | ${[...new Set(bases)].join(" / ")}` : ""}`,
+      counterpart, amount, paid, status: !lease ? "Sin calcular" : amount == null || ambiguous ? "Sin discriminar por parte" : ""
+    }];
+  });
+}
+
+function fieldCretalPaid(share) {
+  return (share.pagos || []).reduce((sum, payment) => sum + Math.round(payment.importe * 100), 0) / 100;
+}
+
+function fieldSummaryCretalRows(bills, role, person, farm, quarter) {
+  return bills.filter((bill) => {
+    const due = formatDateForInput(bill.vencimiento);
+    return !bill.anulado && due >= quarter.from && due <= quarter.to && (!farm || normalizeSearch(bill.campo) === farm);
+  }).flatMap((bill) => (bill.reintegros || [])
+    .filter((share) => normalizeSearch(role === "ARRENDADOR" ? bill.pagador : share.arrendatario) === person)
+    .map((share) => ({
+      date: formatDateForInput(bill.vencimiento), farm: bill.campo, concept: "Reintegro pago CRETAL",
+      detail: `${bill.mes} | ${bill.referencia}`,
+      counterpart: role === "ARRENDADOR" ? share.arrendatario : bill.pagador,
+      amount: share.importe, paid: fieldCretalPaid(share)
+    })));
+}
+
+function renderFieldSummary() {
+  const role = $("#field-summary-role").value;
+  const names = state.fieldContracts.flatMap(fieldContractPartyRowsFromContract)
+    .filter((row) => row.tipo === role).map((row) => row.nombre);
+  fieldOptions("#field-summary-party", names, "Seleccione");
+  const person = normalizeSearch($("#field-summary-party").value);
+  const farm = normalizeSearch($("#field-summary-farm").value);
+  const quarter = fieldSummaryQuarter($("#field-summary-month").value);
+  const body = $("#field-summary-detail");
+  const print = $("#field-summary-print");
+  print.disabled = true;
+  if (!person || !quarter) {
+    body.innerHTML = '<p class="subtle">Seleccione una persona y un trimestre.</p>';
+    return;
+  }
+  const rows = [...fieldSummaryContractRows(fieldDueAgendaRows(), role, person, farm, quarter),
+    ...fieldSummaryCretalRows(state.fieldCretalBills, role, person, farm, quarter)];
+  rows.sort((a, b) => a.date.localeCompare(b.date) || a.concept.localeCompare(b.concept));
+  const heading = `${$("#field-summary-party").value} | ${quarter.label}`;
+  const balance = (row) => Math.max(0, Math.round(row.amount * 100) - Math.round(row.paid * 100)) / 100;
+  const value = (amount) => amount == null ? "-" : moneyValue(amount);
+  const total = rows.filter((row) => row.amount != null && row.paid != null).reduce((sum, row) => sum + balance(row), 0);
+  body.innerHTML = `<h3>${escapeHtml(heading)}</h3>
+    <div class="table-wrap compact-table"><table>
+      <thead><tr><th>Vto. / cierre</th><th>Campo</th><th>Concepto</th><th>Detalle</th><th>${role === "ARRENDADOR" ? "Arrendatario" : "Arrendador"}</th><th>Importe</th><th>Pagado</th><th>Pendiente</th></tr></thead>
+      <tbody>${rows.map((row) => `<tr><td>${escapeHtml(formatDisplayDate(parseAnyLocalDate(row.date)))}</td><td>${escapeHtml(row.farm)}</td>
+        <td>${escapeHtml(row.concept)}</td><td>${escapeHtml(row.detail)}</td><td>${escapeHtml(row.counterpart)}</td>
+        <td class="amount">${value(row.amount)}</td><td class="amount">${value(row.paid)}</td>
+        <td class="amount">${row.status || value(balance(row))}</td></tr>`).join("") || '<tr><td colspan="8">Sin movimientos en este trimestre.</td></tr>'}</tbody>
+      <tfoot><tr class="total"><th colspan="7">Total pendiente determinado</th><td class="amount">${moneyValue(total)}</td></tr></tfoot>
+    </table></div><p class="subtle">Importes de alquiler sin comisiones.</p>`;
+  print.disabled = !rows.length;
+}
+
+function printFieldSummary() {
+  const popup = window.open("", "_blank");
+  if (!popup) return;
+  popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Resumen de arrendamientos</title>
+    <style>body{font:12px Arial;margin:22px;color:#243632}table{width:100%;border-collapse:collapse}th,td{border:1px solid #c4cdca;padding:6px;text-align:left}.amount{text-align:right;white-space:nowrap}@page{size:A4 landscape;margin:10mm}</style></head>
+    <body><h1>Resumen de arrendamientos</h1>${$("#field-summary-detail").innerHTML}</body></html>`);
+  popup.document.close();
+  popup.print();
+}
+
+function renderFieldCretal() {
+  const canWrite = state.usuario?.rol === "ADMIN";
+  $("#field-cretal-form").hidden = !canWrite;
+  $("#field-cretal-body").innerHTML = state.fieldCretalBills.filter((bill) => !bill.anulado)
+    .sort((a, b) => b.mes.localeCompare(a.mes))
+    .map((bill) => `<tr><td>${escapeHtml(bill.mes)}<br>${escapeHtml(bill.referencia)}</td>
+      <td>${escapeHtml(bill.campo)}</td><td>${escapeHtml(bill.pagador)}<br>${escapeHtml(bill.fecha)} | ${moneyValue(bill.importe)}</td>
+      <td>${moneyValue(bill.importePropio)}</td><td>${bill.reintegros.map((share) => {
+        const paid = fieldCretalPaid(share);
+        const balance = Math.max(0, Math.round((share.importe - paid) * 100)) / 100;
+        return `<div><strong>${escapeHtml(share.arrendatario)}</strong> | ${moneyValue(share.importe)} | Pagado ${moneyValue(paid)} | Pendiente ${moneyValue(balance)}
+          ${canWrite && balance ? ` <button type="button" class="small-button" data-cretal-bill="${escapeHtml(bill.id)}" data-cretal-share="${escapeHtml(share.id)}">Registrar reintegro</button>` : ""}
+          ${share.pagos?.length ? `<details><summary>Pagos</summary>${share.pagos.map((payment) => `<div>${escapeHtml(payment.fecha)} | ${moneyValue(payment.importe)} | ${escapeHtml(payment.referencia)}</div>`).join("")}</details>` : ""}</div>`;
+      }).join("")}</td></tr>`).join("") || '<tr><td colspan="5">Sin facturas CRETAL cargadas.</td></tr>';
+}
+
+function renderFieldConsolidated() {
+  const today = dateToInputValue(new Date());
+  for (const [selector, value] of [["#field-summary-month", today.slice(0, 7)], ["#field-cretal-month", today.slice(0, 7)], ["#field-cretal-date", today]]) {
+    if (!$(selector).value) $(selector).value = value;
+  }
+  const farms = state.fieldContracts.map((item) => item.campo);
+  fieldOptions("#field-summary-farm", farms, "Todos");
+  fieldOptions("#field-cretal-farm", farms, "Seleccione");
+  fieldCretalParties();
+  renderFieldSummary();
+  renderFieldCretal();
+}
+
+async function saveFieldCretalForm(event, payment = false) {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type='submit']");
+  if (button.disabled) return;
+  const target = state.fieldCretalPayment;
+  if (payment && !target) return;
+  const route = payment ? `/${encodeURIComponent(target.billId)}/${encodeURIComponent(target.shareId)}/pagos` : "";
+  const prefix = payment ? "#field-cretal-payment-" : "#field-cretal-";
+  const payload = {
+    fecha: $(prefix + "date").value, importe: numberValue(prefix + "amount"), referencia: $(prefix + "reference").value,
+    ...(!payment ? {
+      campo: $("#field-cretal-farm").value, pagador: $("#field-cretal-owner").value, mes: $("#field-cretal-month").value,
+      arrendatario1: $("#field-cretal-tenant-a").value, arrendatario2: $("#field-cretal-tenant-b").value
+    } : {})
+  };
+  const message = $("#field-cretal-message");
+  button.disabled = true;
+  try {
+    state.fieldCretalBills = (await fetchJson(`/api/campos/cretal${route}`, { method: "POST", body: JSON.stringify(payload) })).items;
+    if (payment) closeFieldCretalPayment();
+    $(prefix + "reference").value = "";
+    $(prefix + "amount").value = "";
+    renderFieldCretal();
+    renderFieldSummary();
+    message.textContent = payment ? "Reintegro registrado." : "Factura CRETAL guardada.";
+    message.className = "form-message ok";
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function closeFieldCretalPayment() {
+  state.fieldCretalPayment = null;
+  $("#field-cretal-payment-form").hidden = true;
+}
+
+function openFieldCretalPayment(button) {
+  const bill = state.fieldCretalBills.find((item) => item.id === button.dataset.cretalBill);
+  const share = bill?.reintegros.find((item) => item.id === button.dataset.cretalShare);
+  if (!share) return;
+  state.fieldCretalPayment = { billId: bill.id, shareId: share.id };
+  $("#field-cretal-payment-form").reset();
+  $("#field-cretal-payment-title").textContent = `Registrar reintegro | ${share.arrendatario} | ${bill.referencia}`;
+  $("#field-cretal-payment-date").value = dateToInputValue(new Date());
+  setMoneyInput("#field-cretal-payment-amount", share.importe - fieldCretalPaid(share));
+  $("#field-cretal-payment-form").hidden = false;
+  $("#field-cretal-payment-date").focus();
 }
 
 function filenameFromDisposition(disposition, fallback) {
@@ -12425,6 +12650,18 @@ async function init() {
   });
   $all("[data-fields-tab]").forEach((button) => {
     button.addEventListener("click", () => showFieldsTab(button.dataset.fieldsTab || "contratos"));
+  });
+  ["#field-summary-role", "#field-summary-party", "#field-summary-farm", "#field-summary-month"].forEach((selector) =>
+    $(selector).addEventListener("change", renderFieldSummary));
+  $("#field-summary-print").addEventListener("click", printFieldSummary);
+  $("#field-cretal-farm").addEventListener("change", fieldCretalParties);
+  $("#field-cretal-owner").addEventListener("change", fieldCretalParties);
+  $("#field-cretal-form").addEventListener("submit", (event) => saveFieldCretalForm(event));
+  $("#field-cretal-payment-form").addEventListener("submit", (event) => saveFieldCretalForm(event, true));
+  $("#field-cretal-payment-cancel").addEventListener("click", closeFieldCretalPayment);
+  $("#field-cretal-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cretal-bill]");
+    if (button) openFieldCretalPayment(button);
   });
   $all("[data-fields-tab-go]").forEach((button) => {
     button.addEventListener("click", () => {
