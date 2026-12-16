@@ -1760,6 +1760,7 @@ class BackupDataSource {
       cajaConciliaciones: asArray(backup.cajaConciliaciones),
       fieldContracts: asArray(backup.fieldContracts),
       fieldLeases: asArray(backup.fieldLeases),
+      fieldCretalBills: asArray(backup.fieldCretalBills),
       documentos: asArray(backup.documentos)
     });
   }
@@ -3191,6 +3192,73 @@ class BackupDataSource {
     return { id };
   }
 
+  async getFieldCretalBills() {
+    return asArray(this.readData().fieldCretalBills);
+  }
+
+  async saveFieldCretalBill(input) {
+    const data = this.readData();
+    const bills = asArray(data.fieldCretalBills);
+    const campo = normalizeText(input.campo);
+    const pagador = normalizeText(input.pagador);
+    const tenants = [normalizeText(input.arrendatario1), normalizeText(input.arrendatario2)];
+    const validNames = (contract, role, fallback) => [
+      contract[fallback], ...asArray(contract.partes).filter((part) => normalizeKey(part.tipo) === role).map((part) => part.nombre)
+    ].map(normalizeKey).filter(Boolean);
+    const contracts = asArray(data.fieldContracts).filter((contract) => normalizeKey(contract.campo) === normalizeKey(campo));
+    const matchesTenant = (tenant) => contracts.some((contract) =>
+      validNames(contract, "ARRENDADOR", "arrendador").includes(normalizeKey(pagador))
+      && validNames(contract, "ARRENDATARIO", "arrendatario").includes(normalizeKey(tenant)));
+    const mes = normalizeText(input.mes);
+    const fecha = formatDateForDisplay(input.fecha);
+    const referencia = normalizeText(input.referencia);
+    const cents = Math.round(parseMoney(input.importe) * 100);
+    if (!campo || !pagador || !tenants.every(Boolean) || normalizeKey(tenants[0]) === normalizeKey(tenants[1])
+      || !tenants.every(matchesTenant) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(mes)
+      || !fecha || formatDateLocal(parseDateLoose(fecha)) !== fecha || !referencia || !Number.isSafeInteger(cents) || cents <= 0) {
+      throw Object.assign(new Error("Complete campo, partes de los contratos, mes facturado, fecha, comprobante e importe valido."), { statusCode: 400 });
+    }
+    const refKey = normalizeKey(referencia).replace(/[^A-Z0-9]/g, "");
+    if (!refKey || bills.some((bill) => !bill.anulado && normalizeKey(bill.campo) === normalizeKey(campo)
+      && normalizeKey(bill.referencia).replace(/[^A-Z0-9]/g, "") === refKey)) {
+      throw Object.assign(new Error("Ese comprobante ya esta cargado para el campo o no es valido."), { statusCode: 409 });
+    }
+    const [year, month] = mes.split("-").map(Number);
+    const quarterEnd = Math.ceil(month / 3) * 3;
+    const quarterDue = formatDateLocal(new Date(year, quarterEnd, 0));
+    const share = Math.floor(cents / 4);
+    const bill = {
+      id: `CRETAL-${crypto.randomUUID()}`, campo, mes, fecha, referencia, pagador,
+      importe: cents / 100, importePropio: (cents - 2 * share) / 100, vencimiento: quarterDue,
+      reintegros: tenants.map((arrendatario, index) => ({
+        id: String(index + 1), arrendatario, importe: share / 100, pagos: []
+      }))
+    };
+    data.fieldCretalBills = [...bills, bill];
+    this.saveData(data);
+    return data.fieldCretalBills;
+  }
+
+  async saveFieldCretalPayment(billId, shareId, input) {
+    const data = this.readData();
+    const bill = asArray(data.fieldCretalBills).find((item) => item.id === billId && !item.anulado);
+    const share = asArray(bill?.reintegros).find((item) => item.id === shareId);
+    if (!share) throw Object.assign(new Error("No se encontro el reintegro."), { statusCode: 404 });
+    const cents = Math.round(parseMoney(input.importe) * 100);
+    const fecha = formatDateForDisplay(input.fecha);
+    const referencia = normalizeText(input.referencia);
+    if (!fecha || formatDateLocal(parseDateLoose(fecha)) !== fecha || !Number.isSafeInteger(cents) || cents <= 0) {
+      throw Object.assign(new Error("Ingrese fecha e importe de reintegro validos."), { statusCode: 400 });
+    }
+    const paid = asArray(share.pagos).reduce((sum, payment) => sum + Math.round(payment.importe * 100), 0);
+    if (cents > Math.round(share.importe * 100) - paid) {
+      throw Object.assign(new Error("El pago supera el saldo del reintegro."), { statusCode: 409 });
+    }
+    share.pagos = [...asArray(share.pagos), { id: crypto.randomUUID(), fecha, referencia, importe: cents / 100 }];
+    this.saveData(data);
+    return data.fieldCretalBills;
+  }
+
   async getCajaDiaria() {
     const data = this.readData();
     const items = asArray(data.cajaDiaria)
@@ -3944,6 +4012,9 @@ class PostgresJsonDataSource extends BackupDataSource {
   async saveFieldContract(input) { return this.withRemoteData(() => super.saveFieldContract(input), true); }
   async deleteFieldContract(itemId) { return this.withRemoteData(() => super.deleteFieldContract(itemId), true); }
   async getFieldLeases() { return this.withRemoteData(() => super.getFieldLeases()); }
+  async getFieldCretalBills() { return this.withRemoteData(() => super.getFieldCretalBills()); }
+  async saveFieldCretalBill(input) { return this.withRemoteData(() => super.saveFieldCretalBill(input), true); }
+  async saveFieldCretalPayment(billId, shareId, input) { return this.withRemoteData(() => super.saveFieldCretalPayment(billId, shareId, input), true); }
   async saveFieldLease(input) { return this.withRemoteData(() => super.saveFieldLease(input), true); }
   async deleteFieldLease(itemId) { return this.withRemoteData(() => super.deleteFieldLease(itemId), true); }
   async getCajaDiaria() { return this.withRemoteData(() => super.getCajaDiaria()); }

@@ -655,6 +655,21 @@ async function handleApi(req, res) {
     }
   }
 
+  if (parsed.pathname === "/api/campos/cretal" && req.method === "GET") {
+    sendJson(res, 200, { items: await dataSource.getFieldCretalBills() });
+    return;
+  }
+  if (parsed.pathname === "/api/campos/cretal" && req.method === "POST") {
+    sendJson(res, 201, { items: await dataSource.saveFieldCretalBill(await readBody(req)) });
+    return;
+  }
+  const cretalPaymentMatch = parsed.pathname.match(/^\/api\/campos\/cretal\/([^/]+)\/([^/]+)\/pagos$/);
+  if (cretalPaymentMatch && req.method === "POST") {
+    const [, billId, shareId] = cretalPaymentMatch;
+    sendJson(res, 201, { items: await dataSource.saveFieldCretalPayment(decodeURIComponent(billId), decodeURIComponent(shareId), await readBody(req)) });
+    return;
+  }
+
   const fieldLeaseMatch = parsed.pathname.match(/^\/api\/campos\/arrendamientos\/([^/]+)$/);
   if (fieldLeaseMatch && req.method === "DELETE") {
     await dataSource.deleteFieldLease(decodeURIComponent(fieldLeaseMatch[1]));
