@@ -1117,6 +1117,15 @@
             </div>
             <p class="form-message" id="field-lease-message"></p>
           </form>
+          <section class="advanced-subpanel" id="field-lease-cretal" hidden>
+            <div class="panel-head"><h3>Reintegro pago CRETAL</h3><span class="subtle" id="field-lease-cretal-period"></span></div>
+            <div class="table-wrap compact-table">
+              <table><thead><tr><th>Comprobante</th><th>A favor de</th><th>Arrendatario</th><th>Importe</th><th>Pagado</th><th>Pendiente</th><th>Acciones</th></tr></thead>
+                <tbody id="field-lease-cretal-body"></tbody></table>
+            </div>
+            <div id="field-lease-cretal-payment-host"></div>
+            <p class="form-message" id="field-lease-cretal-message" role="status"></p>
+          </section>
         </div>
         </div>
 
@@ -1234,7 +1243,7 @@
             <div class="table-wrap compact-table">
               <table><thead><tr><th>Mes / Comprobante</th><th>Campo</th><th>Pago original</th><th>Parte propia</th><th>Reintegros</th></tr></thead><tbody id="field-cretal-body"></tbody></table>
             </div>
-            <form id="field-cretal-payment-form" hidden>
+            <div id="field-cretal-payment-host"><form id="field-cretal-payment-form" hidden>
               <h3 id="field-cretal-payment-title">Registrar reintegro</h3>
               <div class="form-grid">
                 <label>Fecha<input type="date" id="field-cretal-payment-date" required></label>
@@ -1245,7 +1254,7 @@
                 <button type="button" class="ghost-button" id="field-cretal-payment-cancel">Cancelar</button>
                 <button type="submit" class="primary-button">Guardar reintegro</button>
               </div>
-            </form>
+            </form></div>
             <p class="form-message" id="field-cretal-message" role="status"></p>
           </section>
         </div>
@@ -3005,7 +3014,7 @@
       </section>
     </main>
 
-  <script src="/app.js?v=20261216-campos-cretal"></script>
+  <script src="/app.js?v=20261216-campos-cretal-cuota"></script>
   </body>
 </html>
 

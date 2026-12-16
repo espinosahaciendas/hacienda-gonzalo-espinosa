@@ -225,6 +225,16 @@ function showFieldsTab(tab = "contratos") {
     });
   }
   if (target === "resumen" || target === "cretal") refreshFieldConsolidated(target);
+  if (state.fieldCretalPayment) closeFieldCretalPayment();
+  if (target === "calculo") {
+    fetchJson("/api/campos/cretal").then((result) => {
+      state.fieldCretalBills = result.items || [];
+      if ($('[data-fields-tab-panel="calculo"].active')) renderFieldLeaseCretal();
+    }).catch((error) => {
+      $("#field-lease-cretal-message").textContent = error.message;
+      $("#field-lease-cretal").hidden = false;
+    });
+  }
 }
 
 function preferredInitialView() {
@@ -416,6 +426,13 @@ function fieldSummaryContractRows(agenda, role, person, farm, quarter) {
     const amount = !lease ? null : distribution.length
       ? distribution.reduce((sum, row) => sum + Number(row.totalCuota || 0), 0)
       : roleParties.length === 1 ? base : null;
+    const billed = distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.facturado || 0), 0)
+      : Number(lease?.facturadoTotal || 0);
+    const cash = distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.efectivo || 0), 0)
+      : Number(lease?.efectivoTotal || 0);
+    const hasSplit = amount != null && Math.abs(amount - billed - cash) < 0.01;
     const paymentRows = (lease?.pagos || []).filter((payment) => isFieldLeaseSettledPayment(payment)
       && !isFieldLeaseCommissionPayment(payment) && fieldLeasePaymentAppliesToParty(payment, role));
     const ambiguous = roleParties.length > 1 && paymentRows.some((payment) => !payment.partyKey);
@@ -429,7 +446,8 @@ function fieldSummaryContractRows(agenda, role, person, farm, quarter) {
     return [{
       date: due.dueDate, farm: contract.campo, concept: "Alquiler",
       detail: `${fieldContractLabel(contract)}${due.cuotaNumero ? ` | Cuota ${due.cuotaNumero}` : ""}${bases.length ? ` | ${[...new Set(bases)].join(" / ")}` : ""}`,
-      counterpart, amount, paid, status: !lease ? "Sin calcular" : amount == null || ambiguous ? "Sin discriminar por parte" : ""
+      counterpart, amount, paid, billed: hasSplit ? billed : null, cash: hasSplit ? cash : null,
+      status: !lease ? "Sin calcular" : amount == null || ambiguous ? "Sin discriminar por parte" : ""
     }];
   });
 }
@@ -450,6 +468,37 @@ function fieldSummaryCretalRows(bills, role, person, farm, quarter) {
       counterpart: role === "ARRENDADOR" ? share.arrendatario : bill.pagador,
       amount: share.importe, paid: fieldCretalPaid(share)
     })));
+}
+
+function fieldLeaseCretalRows(bills, contract, quarter) {
+  if (!contract?.campo || !quarter) return [];
+  const parties = fieldContractPartyRowsFromContract(contract);
+  const owners = new Set(parties.filter((row) => row.tipo === "ARRENDADOR").map((row) => normalizeSearch(row.nombre)));
+  const tenants = new Set(parties.filter((row) => row.tipo === "ARRENDATARIO").map((row) => normalizeSearch(row.nombre)));
+  return bills.filter((bill) => {
+    const date = formatDateForInput(bill.vencimiento);
+    return !bill.anulado && normalizeSearch(bill.campo) === normalizeSearch(contract.campo)
+      && owners.has(normalizeSearch(bill.pagador)) && date >= quarter.from && date <= quarter.to;
+  }).flatMap((bill) => (bill.reintegros || [])
+    .filter((share) => tenants.has(normalizeSearch(share.arrendatario))).map((share) => ({ bill, share })));
+}
+
+function renderFieldLeaseCretal(calc = fieldLeaseCurrentInput()) {
+  const target = $("#field-lease-cretal");
+  const contract = currentFieldContractForCalculation();
+  const quarter = fieldSummaryQuarter(formatDateForInput(state.fieldLeaseAgendaDue?.date || calc.vencimiento || calc.fecha).slice(0, 7));
+  const rows = fieldLeaseCretalRows(state.fieldCretalBills, contract, quarter);
+  target.hidden = !rows.length;
+  if (!rows.length) return;
+  $("#field-lease-cretal-period").textContent = `${quarter.label} | Saldo separado del alquiler`;
+  $("#field-lease-cretal-body").innerHTML = rows.map(({ bill, share }) => {
+    const paid = fieldCretalPaid(share);
+    const balance = Math.max(0, Math.round((share.importe - paid) * 100)) / 100;
+    return `<tr><td>${escapeHtml(bill.mes)} | ${escapeHtml(bill.referencia)}</td>
+      <td>${escapeHtml(bill.pagador)}</td><td>${escapeHtml(share.arrendatario)}</td>
+      <td class="amount">${moneyValue(share.importe)}</td><td class="amount">${moneyValue(paid)}</td><td class="amount">${moneyValue(balance)}</td>
+      <td>${state.usuario?.rol === "ADMIN" && balance > 0 ? `<button type="button" class="small-button" data-cretal-bill="${escapeHtml(bill.id)}" data-cretal-share="${escapeHtml(share.id)}">Registrar reintegro</button>` : ""}</td></tr>`;
+  }).join("");
 }
 
 function renderFieldSummary() {
@@ -474,14 +523,18 @@ function renderFieldSummary() {
   const balance = (row) => Math.max(0, Math.round(row.amount * 100) - Math.round(row.paid * 100)) / 100;
   const value = (amount) => amount == null ? "-" : moneyValue(amount);
   const total = rows.filter((row) => row.amount != null && row.paid != null).reduce((sum, row) => sum + balance(row), 0);
+  const billedTotal = rows.reduce((sum, row) => sum + (row.billed || 0), 0);
+  const cashTotal = rows.reduce((sum, row) => sum + (row.cash || 0), 0);
   body.innerHTML = `<h3>${escapeHtml(heading)}</h3>
     <div class="table-wrap compact-table"><table>
-      <thead><tr><th>Vto. / cierre</th><th>Campo</th><th>Concepto</th><th>Detalle</th><th>${role === "ARRENDADOR" ? "Arrendatario" : "Arrendador"}</th><th>Importe</th><th>Pagado</th><th>Pendiente</th></tr></thead>
+      <thead><tr><th>Vto. / cierre</th><th>Campo</th><th>Concepto</th><th>Detalle</th><th>${role === "ARRENDADOR" ? "Arrendatario" : "Arrendador"}</th><th>Facturado / contrato</th><th>Efectivo</th><th>Importe</th><th>Pagado</th><th>Pendiente</th></tr></thead>
       <tbody>${rows.map((row) => `<tr><td>${escapeHtml(formatDisplayDate(parseAnyLocalDate(row.date)))}</td><td>${escapeHtml(row.farm)}</td>
         <td>${escapeHtml(row.concept)}</td><td>${escapeHtml(row.detail)}</td><td>${escapeHtml(row.counterpart)}</td>
+        <td class="amount">${value(row.billed)}</td><td class="amount">${value(row.cash)}</td>
         <td class="amount">${value(row.amount)}</td><td class="amount">${value(row.paid)}</td>
-        <td class="amount">${row.status || value(balance(row))}</td></tr>`).join("") || '<tr><td colspan="8">Sin movimientos en este trimestre.</td></tr>'}</tbody>
-      <tfoot><tr class="total"><th colspan="7">Total pendiente determinado</th><td class="amount">${moneyValue(total)}</td></tr></tfoot>
+        <td class="amount">${row.status || value(balance(row))}</td></tr>`).join("") || '<tr><td colspan="10">Sin movimientos en este trimestre.</td></tr>'}</tbody>
+      <tfoot><tr class="total"><th colspan="5">Totales de alquiler discriminados</th><td class="amount">${moneyValue(billedTotal)}</td><td class="amount">${moneyValue(cashTotal)}</td><td colspan="3"></td></tr>
+        <tr class="total"><th colspan="9">Total pendiente determinado</th><td class="amount">${moneyValue(total)}</td></tr></tfoot>
     </table></div><p class="subtle">Importes de alquiler sin comisiones.</p>`;
   print.disabled = !rows.length;
 }
@@ -540,7 +593,7 @@ async function saveFieldCretalForm(event, payment = false) {
       arrendatario1: $("#field-cretal-tenant-a").value, arrendatario2: $("#field-cretal-tenant-b").value
     } : {})
   };
-  const message = $("#field-cretal-message");
+  const message = $(payment && target.inLease ? "#field-lease-cretal-message" : "#field-cretal-message");
   button.disabled = true;
   try {
     state.fieldCretalBills = (await fetchJson(`/api/campos/cretal${route}`, { method: "POST", body: JSON.stringify(payload) })).items;
@@ -549,6 +602,7 @@ async function saveFieldCretalForm(event, payment = false) {
     $(prefix + "amount").value = "";
     renderFieldCretal();
     renderFieldSummary();
+    if (payment && target.inLease) renderFieldLeaseCretal();
     message.textContent = payment ? "Reintegro registrado." : "Factura CRETAL guardada.";
     message.className = "form-message ok";
   } catch (error) {
@@ -568,12 +622,15 @@ function openFieldCretalPayment(button) {
   const bill = state.fieldCretalBills.find((item) => item.id === button.dataset.cretalBill);
   const share = bill?.reintegros.find((item) => item.id === button.dataset.cretalShare);
   if (!share) return;
-  state.fieldCretalPayment = { billId: bill.id, shareId: share.id };
-  $("#field-cretal-payment-form").reset();
+  const inLease = Boolean(button.closest("#field-lease-cretal"));
+  state.fieldCretalPayment = { billId: bill.id, shareId: share.id, inLease };
+  const form = $("#field-cretal-payment-form");
+  $(inLease ? "#field-lease-cretal-payment-host" : "#field-cretal-payment-host").append(form);
+  form.reset();
   $("#field-cretal-payment-title").textContent = `Registrar reintegro | ${share.arrendatario} | ${bill.referencia}`;
   $("#field-cretal-payment-date").value = dateToInputValue(new Date());
   setMoneyInput("#field-cretal-payment-amount", share.importe - fieldCretalPaid(share));
-  $("#field-cretal-payment-form").hidden = false;
+  form.hidden = false;
   $("#field-cretal-payment-date").focus();
 }
 
@@ -3162,6 +3219,7 @@ function updateFieldLeasePreview() {
   if (!$("#field-lease-total")) return;
   renderFieldLeaseLineQuoteRows(currentFieldContractForCalculation() || {});
   const calc = fieldLeaseCurrentInput();
+  renderFieldLeaseCretal(calc);
   const setPreview = (selector, value) => {
     const node = $(selector);
     if (node) node.textContent = value;
@@ -12660,6 +12718,10 @@ async function init() {
   $("#field-cretal-payment-form").addEventListener("submit", (event) => saveFieldCretalForm(event, true));
   $("#field-cretal-payment-cancel").addEventListener("click", closeFieldCretalPayment);
   $("#field-cretal-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cretal-bill]");
+    if (button) openFieldCretalPayment(button);
+  });
+  $("#field-lease-cretal-body").addEventListener("click", (event) => {
     const button = event.target.closest("[data-cretal-bill]");
     if (button) openFieldCretalPayment(button);
   });
