@@ -10883,6 +10883,11 @@ function isFrigorificoIvaOperation(operation = state.currentOperation) {
   return String(draft.calculoFrigorificoComp || liquidation.calculoFrigorificoComp || "").toUpperCase() === "SI";
 }
 
+function sellerIvaIncludedTitle(operation, otherTitle) {
+  const destination = normalizeSearch(operation?.destino || operation?.draftData?.destino || "");
+  return destination.includes("invernada") ? "Calculo vendedor con IVA incluido" : otherTitle;
+}
+
 function isAnticipatedOperation(operation = state.currentOperation) {
   const type = String((operation && operation.tipo) || "").toUpperCase();
   const draft = operation && operation.draftData ? operation.draftData : {};
@@ -10954,6 +10959,7 @@ function renderSpecialOperationPanels() {
   const isFrigo = isFrigorificoIvaOperation(operation);
   frigoBox.hidden = !isFrigo;
   if (isFrigo) {
+    $("#seller-iva-included-title").textContent = sellerIvaIncludedTitle(operation, "Calculo vendedor por venta a frigorifico con IVA incluido");
     const calc = getFrigorificoCalc(operation);
     if (document.activeElement !== $("#frigo-neto-final")) setMoneyInput("#frigo-neto-final", calc.netoFinal);
     if (document.activeElement !== $("#frigo-bruto-sin-iva")) setMoneyInput("#frigo-bruto-sin-iva", calc.brutoSinIva);
@@ -12058,7 +12064,7 @@ function renderReport() {
   ` : "";
   const frigoReport = frigoCalc ? `
     <div class="report-section">
-      <h3>Calculo vendedor por frigorifico con IVA incluido</h3>
+      <h3>${sellerIvaIncludedTitle(operation, "Calculo vendedor por frigorifico con IVA incluido")}</h3>
       <table class="report-table">
         <tbody>
           <tr><th>Imp. neto final con IVA</th><td>${moneyValue(frigoCalc.netoFinal)}</td><th>Imp. bruto OP sin IVA</th><td>${moneyValue(frigoCalc.brutoSinIva)}</td></tr>
