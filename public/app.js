@@ -7314,8 +7314,23 @@ function selectedCompensationOrigin() {
   return found || null;
 }
 
-function selectedCompensationSignedTotal() {
-  return compensationAppliedSignedTotal(selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked"));
+function planSelectedCompensation(rows, origin) {
+  if (!String(origin?.id || "").startsWith("FONDO:") || rows.some((row) => row.signedPending < 0)) {
+    return { applications: compensationImputationRows(rows), signed: compensationAppliedSignedTotal(rows), fromFund: false };
+  }
+  const dates = new Map((state.cuenta?.movimientos || []).map((movement) => [
+    String(movement.id), parseAnyLocalDate(movement.vencimiento || movement.fecha)?.getTime() ?? Infinity
+  ]));
+  const ordered = [...rows].sort((a, b) =>
+    (dates.get(String(a.movementId)) ?? Infinity) - (dates.get(String(b.movementId)) ?? Infinity));
+  let available = Math.max(0, Math.round(Number(origin.balance || 0) * 100));
+  const applications = ordered.flatMap((row) => {
+    const cents = Math.min(available, Math.round(row.pending * 100));
+    available -= cents;
+    return cents > 0 ? [{ movementId: row.movementId, importe: cents / 100 }] : [];
+  });
+  const signed = applications.reduce((sum, row) => sum + Math.round(row.importe * 100), 0) / 100;
+  return { applications, signed, fromFund: true };
 }
 
 function renderCompensationBalancePreview() {
@@ -7334,7 +7349,9 @@ function renderCompensationBalancePreview() {
   }
   const origin = selectedCompensationOrigin();
   const before = opening ? 0 : (origin?.balance ?? compensationAvailableBalanceForClient($("#cc-payment-client").value));
-  const selected = selectedCompensationSignedTotal();
+  const rows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
+  const plan = planSelectedCompensation(rows, origin);
+  const selected = plan.signed;
   const after = before - selected;
   const selectedDisplay = opening ? after : selected;
   $("#cc-comp-balance-before").textContent = moneyValue(before);
@@ -7344,6 +7361,22 @@ function renderCompensationBalancePreview() {
   $("#cc-comp-selected").className = amountClass(selectedDisplay);
   $("#cc-comp-balance-after").textContent = moneyValue(after);
   $("#cc-comp-balance-after").className = amountClass(after);
+  const appliedById = new Map(plan.applications.map((item) => [String(item.movementId), item.importe]));
+  $all("[data-cc-impute]").forEach((checkbox) => {
+    const preview = checkbox.closest("tr")?.querySelector("[data-cc-fund-preview]");
+    if (!preview) return;
+    preview.hidden = !plan.fromFund || !checkbox.checked;
+    if (!preview.hidden) {
+      const applied = appliedById.get(checkbox.dataset.ccImpute) || 0;
+      const balance = Math.max(0, Number(checkbox.dataset.ccPending) - applied);
+      preview.textContent = `Se aplica ${moneyValue(applied)} | Queda ${moneyValue(balance)}`;
+    }
+  });
+  if (plan.fromFund) {
+    const pending = rows.reduce((sum, row) => sum + Math.round(row.pending * 100), 0) / 100 - selected;
+    if (rows.length) $("#cc-imputation-summary").textContent = `A aplicar ${moneyValue(selected)} | Queda pendiente ${moneyValue(pending)}`;
+    setMoneyInput("#cc-payment-amount", selected);
+  }
 }
 
 function fundEntryDescription(payment) {
@@ -7670,7 +7703,7 @@ function renderCurrentAccountImputations() {
   const movementRows = visibleMovements.map((movement) => {
         const pending = Number(movement.importePendiente ?? Math.abs(movement.importe));
         const signedPending = Math.sign(Number(movement.importe || 0)) * pending;
-        return `<tr><td><input type="checkbox" data-cc-impute="${escapeHtml(movement.id)}" data-cc-pending="${pending}" data-cc-signed-pending="${signedPending}" data-cc-concepto="${escapeHtml(movement.concepto || "")}" data-cc-comprobante="${escapeHtml(movement.comprobante || "")}"></td><td>${escapeHtml(movement.vencimiento || "-")}</td><td>${escapeHtml(movement.concepto || "-")}</td><td>${escapeHtml(movement.comprobante || "-")}</td><td>${moneyValue(pending)}</td><td><input class="money-input cc-imputation-amount" data-cc-apply-amount value="${escapeHtml(moneyValue(pending))}" inputmode="decimal" aria-label="Importe a aplicar" disabled></td></tr>`;
+        return `<tr><td><input type="checkbox" data-cc-impute="${escapeHtml(movement.id)}" data-cc-pending="${pending}" data-cc-signed-pending="${signedPending}" data-cc-concepto="${escapeHtml(movement.concepto || "")}" data-cc-comprobante="${escapeHtml(movement.comprobante || "")}"></td><td>${escapeHtml(movement.vencimiento || "-")}</td><td>${escapeHtml(movement.concepto || "-")}</td><td>${escapeHtml(movement.comprobante || "-")}</td><td>${moneyValue(pending)}</td><td><input class="money-input cc-imputation-amount" data-cc-apply-amount value="${escapeHtml(moneyValue(pending))}" inputmode="decimal" aria-label="Importe a aplicar" disabled><small class="subtle" data-cc-fund-preview hidden></small></td></tr>`;
       }).join("");
   $("#cc-imputation-body").innerHTML = availableCount
     ? `${invoiceRows}${movementRows}`
@@ -8870,9 +8903,12 @@ function exportCurrentAccountCalendarCsv() {
 
 async function saveCurrentAccountPayment(printReceipt = false) {
   try {
-    const amount = numberValue("#cc-payment-amount");
     const paymentType = $("#cc-payment-type").value;
     const selectedRows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
+    const selectedOrigin = paymentType === "COMPENSACION" ? selectedCompensationOrigin() : null;
+    const plan = paymentType === "COMPENSACION" ? planSelectedCompensation(selectedRows, selectedOrigin) : null;
+    if (plan?.fromFund && !plan.applications.length) throw new Error("Seleccione al menos un vencimiento y un fondo con saldo.");
+    const amount = plan?.fromFund ? plan.signed : numberValue("#cc-payment-amount");
     const expenseInstrumentTotal = paymentType === "PAGO"
       ? currentPaymentInstruments.filter((item) => item.aplicacion === "GASTO").reduce((sum, item) => sum + Number(item.importe || 0), 0)
       : 0;
@@ -8885,14 +8921,14 @@ async function saveCurrentAccountPayment(printReceipt = false) {
     const accountImpactAmount = paymentType === "PAGO" ? amount - expenseInstrumentTotal : amount;
     if (accountImpactAmount < -0.01) throw new Error("Los instrumentos aplicados a gastos no pueden superar el total del pago.");
     const selectedSignedTotal = paymentType === "COMPENSACION"
-      ? compensationAppliedSignedTotal(selectedRows)
+      ? plan.signed
       : selectedRows.reduce((sum, row) => sum + Number(row.signedPending || 0), 0);
     const fundSource = paymentType === "FONDO" ? selectedFundSource() : null;
     if (paymentType === "FONDO" && !fundSource) {
       throw new Error("Seleccione la transferencia o instrumento que recibio directamente el cliente.");
     }
     const compensationOrigin = paymentType === "COMPENSACION"
-      ? selectedCompensationOrigin()
+      ? selectedOrigin
       : paymentType === "FONDO"
         ? {
             id: `FONDO:${fundSource.paymentId}:${fundSource.instrumentId}`,
@@ -8926,7 +8962,9 @@ async function saveCurrentAccountPayment(printReceipt = false) {
         sourcePaymentId: fundSource?.paymentId,
         sourceInstrumentId: fundSource?.instrumentId,
         instrumentos: currentPaymentInstruments,
-        imputaciones: paymentType === "FONDO" ? [] : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amount, paymentType),
+        imputaciones: paymentType === "FONDO" ? [] : plan
+          ? plan.applications
+          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amount, paymentType),
         contrapartida: $("#cc-counterparty-enabled").checked ? {
           tipo: $("#cc-counterparty-type").value,
           cliente: $("#cc-counterparty-client").value,
@@ -13027,7 +13065,7 @@ async function init() {
     if ($("#cc-payment-type").value === "FONDO") renderFundSourceOptions();
     renderCompensationBalancePreview();
   });
-  $("#cc-comp-origin").addEventListener("change", renderCompensationBalancePreview);
+  $("#cc-comp-origin").addEventListener("change", refreshPrimaryImputationSummary);
   $("#cc-fund-source").addEventListener("change", syncSelectedFundSource);
   $("#cc-payment-type").addEventListener("change", () => {
     $("#cc-counterparty-type").value = $("#cc-payment-type").value === "PAGO" ? "COBRO" : "PAGO";
