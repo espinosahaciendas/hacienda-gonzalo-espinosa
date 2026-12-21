@@ -620,6 +620,7 @@ function allocatePaymentImputations(items, budget) {
 }
 
 function normalizeCompensationImputations(payment, movements, resolveMovementId = (id) => id) {
+  const minimum = String(payment?.compensationOriginId || "").startsWith("FONDO:") ? 0 : 0.01;
   const items = asArray(payment?.imputaciones)
     .map((item) => {
       const movement = movementForPaymentImputation(item, movements, resolveMovementId);
@@ -631,7 +632,7 @@ function normalizeCompensationImputations(payment, movements, resolveMovementId 
         signoMovimiento: Math.sign(parseMoney(movement?.importe || 0))
       };
     })
-    .filter((item) => item.movementId && parseMoney(item.importe) > 0.01);
+    .filter((item) => item.movementId && parseMoney(item.importe) > minimum);
   if (normalizeKey(payment?.tipo) !== "COMPENSACION") return items.map(({ signoMovimiento, ...item }) => item);
   const positiveItems = items.filter((item) => item.signoMovimiento > 0);
   const negativeItems = items.filter((item) => item.signoMovimiento < 0);
@@ -3735,7 +3736,38 @@ class BackupDataSource {
         }
       }
     }
-    if (tipo === "COMPENSACION" && imputacionesInput.length) {
+    const fundOriginId = normalizeText(input.compensationOriginId);
+    if (tipo === "COMPENSACION" && fundOriginId.startsWith("FONDO:")) {
+      const ledger = payments.filter((payment) => !payment.anulado
+        && normalizeKey(payment.cliente) === normalizeKey(cliente)
+        && normalizeText(payment.compensationOriginId) === fundOriginId);
+      const funds = ledger.filter((payment) => normalizeKey(payment.tipo) === "FONDO");
+      const available = ledger.reduce((sum, payment) => {
+        const type = normalizeKey(payment.tipo);
+        if (type === "FONDO") return sum + Math.round(parseMoney(payment.importe) * 100);
+        if (type === "COMPENSACION") return sum + Math.round(signedPayment(payment) * 100);
+        return sum;
+      }, 0);
+      const requested = new Map();
+      for (const item of imputacionesInput) {
+        requested.set(item.movementId, (requested.get(item.movementId) || 0) + Math.round(item.importe * 100));
+      }
+      const total = [...requested.values()].reduce((sum, cents) => sum + cents, 0);
+      if (funds.length !== 1 || total <= 0 || total > available || total !== Math.round(importe * 100)) {
+        throw Object.assign(new Error("La aplicacion no coincide con el saldo disponible del instrumento. Actualice la cuenta corriente."), { statusCode: 409 });
+      }
+      const movements = new Map(buildAccountData(data).movimientos.map((item) => [String(item.id), item]));
+      for (const [id, cents] of requested) {
+        const item = movements.get(id);
+        if (!item || item.paymentId || item.importe <= 0 || normalizeKey(item.cliente) !== normalizeKey(cliente)
+          || cents <= 0 || cents > Math.round(item.importePendiente * 100)) {
+          throw Object.assign(new Error("La aplicacion supera el saldo del vencimiento o el movimiento no corresponde al cliente."), { statusCode: 409 });
+        }
+      }
+      imputacionesInput = [...requested].map(([movementId, cents]) => ({ movementId, importe: cents / 100 }));
+      importeFinal = total / 100;
+      importeFirmadoFinal = -importeFinal;
+    } else if (tipo === "COMPENSACION" && imputacionesInput.length) {
       const cuentaActual = buildAccountData(data);
       const movements = asArray(cuentaActual.movimientos);
       imputacionesInput = normalizeCompensationImputations({ tipo, imputaciones: imputacionesInput }, movements);
