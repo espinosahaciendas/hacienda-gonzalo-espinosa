@@ -528,6 +528,7 @@ function pushMovement(list, movement) {
     concepto: movement.concepto || "",
     comprobante: movement.comprobante || "",
     operacion: movement.operacion || "",
+    cabezasOperacion: Number(movement.cabezasOperacion || 0),
     paymentId: movement.paymentId || "",
     contraparte: movement.contraparte || "",
     vendedor: movement.vendedor || "",
@@ -660,6 +661,11 @@ function compensationImputationOffset(items, movements, resolveMovementId = (id)
 
 function buildOperationAccountMovements(operation, options = {}) {
   const draft = operation.draftData || {};
+  const saleLines = asArray(draft.saleLines).length ? draft.saleLines : asArray(operation.saleLines);
+  const cabezasOperacion = saleLines.reduce((sum, line) => {
+    const heads = Number(line.cabezas);
+    return sum + (Number.isSafeInteger(heads) && heads > 0 ? heads : 0);
+  }, 0);
   const liq = draft.liquidacion || {};
   const liquidationConfirmed = Boolean(draft.liquidacionConfirmada)
     || normalizeKey(operation.liquidacionEstado) === "CONFIRMADA"
@@ -753,6 +759,7 @@ function buildOperationAccountMovements(operation, options = {}) {
         concepto: conceptWithCounterpart(conceptSuffix, counterpart),
         comprobante,
         operacion: operation.id,
+        cabezasOperacion: tipoAjuste ? 0 : cabezasOperacion,
         parte: String(role || "").startsWith("VENDEDOR") ? "VENDEDOR" : String(role || "").startsWith("COMPRADOR") ? "COMPRADOR" : "",
         contraparte: counterpart,
         vendedor: operation.vendedor || draft.vendedor || "",
@@ -917,6 +924,7 @@ function buildOperationAccountMovements(operation, options = {}) {
           concepto: conceptWithCounterpart(`${baseConcept}${multiple ? ` cuota ${index + 1}` : ""}`, counterpart),
           comprobante,
           operacion: operation.id,
+          cabezasOperacion,
           parte: String(role || "").includes("VENDEDOR") ? "VENDEDOR" : String(role || "").includes("COMPRADOR") ? "COMPRADOR" : "",
           contraparte: counterpart,
           vendedor: operation.vendedor || draft.vendedor || "",
