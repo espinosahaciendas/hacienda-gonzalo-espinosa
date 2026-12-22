@@ -6785,6 +6785,7 @@ function renderCuentaCorriente() {
     : "Ordenados por fecha de vencimiento.";
 
   const imputationsByMovement = currentAccountImputationsByMovement();
+  const operationsWithHeads = new Set();
   $("#cc-movements-body").innerHTML = movements.length
     ? movements.slice(0, 200).map((movement) => {
         const detail = commissionistDetailFromObservation(movement.observacion);
@@ -6806,7 +6807,7 @@ function renderCuentaCorriente() {
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(currentAccountMovementConceptForDisplay(movement, payment))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
-          <td>${escapeHtml(movement.operacion || "-")}</td>
+          <td>${currentAccountOperationCell(movement, operationsWithHeads, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${escapeHtml(currentAccountMovementStatusForDisplay(movement, viewMode))}</td>
           <td>${quickAction}${quickAction && baseActions ? " " : ""}${baseActions}${documentActionButtons(movement)}</td>
@@ -8220,9 +8221,20 @@ function commissionistDetailReportRow(detail) {
   </tr>`;
 }
 
+function currentAccountOperationCell(movement, known, viewMode) {
+  const operation = escapeHtml(movement.operacion || "-");
+  const heads = Number(movement.cabezasOperacion || 0);
+  if (viewMode !== "CLIENTE" || !movement.operacion || movement.paymentId || heads <= 0) return operation;
+  const key = JSON.stringify([movement.operacion, normalizeAccountName(movement.cliente), Math.sign(movement.importe)]);
+  if (known.has(key)) return operation;
+  known.add(key);
+  return `${operation}<br><small>${plainNumberValue(heads)} ${heads === 1 ? "cabeza" : "cabezas"}</small>`;
+}
+
 function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode = "CLIENTE") {
   if (!rows.length) return `<tr><td colspan="10">Sin movimientos para los filtros aplicados.</td></tr>`;
   const renderedCommissionistGroups = new Set();
+  const operationsWithHeads = new Set();
   return rows.map((movement) => {
     const detail = commissionistDetailFromObservation(movement.observacion);
     const groupId = detail?.liquidacionId || "";
@@ -8283,7 +8295,7 @@ function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode 
       <td>${escapeHtml(movement.cliente || "-")}</td>
       <td>${escapeHtml(conceptDisplay)}</td>
       <td>${escapeHtml(movement.comprobante || "-")}</td>
-      <td>${escapeHtml(movement.operacion || "-")}</td>
+      <td>${currentAccountOperationCell(movement, operationsWithHeads, viewMode)}</td>
       <td class="amount ${amountDisplay.value < 0 ? "negative" : "positive"}">${amountDisplay.text}</td>
       <td class="amount">${imputed === null ? "-" : moneyValue(imputed)}</td>
       <td class="amount ${pending !== null && pending < 0 ? "negative" : "positive"}">${pending === null ? "-" : moneyValue(pending)}</td>
