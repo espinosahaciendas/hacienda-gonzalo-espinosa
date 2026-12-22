@@ -6798,7 +6798,7 @@ function renderCuentaCorriente() {
             ? `<button type="button" class="small-button" data-cc-operation-report="${escapeHtml(movement.operacion)}">Ver comprobante</button>`
             : externalMovementActions(movement);
         const quickAction = currentAccountQuickPaymentButton(movement);
-        const amountDisplay = currentAccountMovementAmountForDisplay(movement, payment);
+        const amountDisplay = currentAccountScreenAmountForDisplay(movement, payment, viewMode);
         const imputationRows = currentAccountImputationRowsHtml(movement, imputationsByMovement.get(String(movement.id)) || [], 9);
         return `
         <tr class="${isCashMovement(movement) ? "movement-cash" : ""} ${isPriceDifferenceCommissionAdjustment(movement) ? "movement-adjustment" : ""} ${movement.estado === "ANULADO" ? "movement-cancelled" : ""}">
@@ -7921,6 +7921,20 @@ function currentAccountMovementAmountForDisplay(movement, payment) {
     return { value: applied, text: `${moneyValue(applied)} aplicado`, className: "amount-positive" };
   }
   return { value: signed, text: moneyValue(signed), className: amountClass(signed) };
+}
+
+function currentAccountScreenAmountForDisplay(movement, payment, viewMode) {
+  const display = currentAccountMovementAmountForDisplay(movement, payment);
+  const original = Number(movement.importe || 0);
+  const pending = Math.abs(display.value);
+  if (viewMode !== "CLIENTE" || movement.paymentId || movement.estado === "ANULADO"
+    || movement.importePendiente == null || Math.round(pending * 100) >= Math.round(Math.abs(original) * 100)) {
+    return display;
+  }
+  return {
+    className: amountClass(original),
+    text: `${moneyValue(original)}<br><small class="subtle">Pendiente: ${moneyValue(pending)}</small>`
+  };
 }
 
 function currentAccountMovementConceptForDisplay(movement, payment) {
