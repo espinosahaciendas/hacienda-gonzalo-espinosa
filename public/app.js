@@ -8402,6 +8402,10 @@ function currentAccountBusinessPrintHtml(groups) {
     <td class="amount">${moneyValue((group.pending - pendingCash) / 100)}</td>
     <td class="amount">${moneyValue(pendingCash / 100)}</td>
     <td class="amount balance">${moneyValue(group.pending / 100)}</td></tr>`).join("");
+  const totals = summaries.reduce((sum, { group, pendingCash }) => ({
+    pending: sum.pending + group.pending,
+    cash: sum.cash + pendingCash
+  }), { pending: 0, cash: 0 });
   const sections = summaries.map(({ group, pendingItems }) => {
     const pendingLines = pendingItems.map((item) =>
       `<li>${escapeHtml(item.date)} | ${item.concept}: <strong>${moneyValue(item.amount / 100)}</strong></li>`).join("");
@@ -8433,7 +8437,13 @@ function currentAccountBusinessPrintHtml(groups) {
     </section>`;
   }).join("");
   return `<section class="business-print-summary"><h2>Resumen por venta o compra</h2>
-    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Liquidaci&oacute;n<br>pendiente</th><th>Efectivo<br>pendiente</th><th class="balance">Total<br>pendiente</th></tr></thead><tbody>${summaryRows}</tbody></table>
+    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Liquidaci&oacute;n<br>pendiente</th><th>Efectivo<br>pendiente</th><th class="balance">Total<br>pendiente</th></tr></thead>
+      <tbody>${summaryRows}</tbody>
+      <tfoot><tr class="balance"><th scope="row" colspan="6">Totales del PDF</th>
+        <td class="amount"><strong>${moneyValue((totals.pending - totals.cash) / 100)}</strong></td>
+        <td class="amount"><strong>${moneyValue(totals.cash / 100)}</strong></td>
+        <td class="amount"><strong>${moneyValue(totals.pending / 100)}</strong></td></tr></tfoot>
+    </table>
   </section>${sections}`;
 }
 
