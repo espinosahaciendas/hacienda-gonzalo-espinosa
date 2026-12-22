@@ -12,7 +12,7 @@
     <link rel="apple-touch-icon" href="/logo-espinosa-blanco.png">
     <link rel="manifest" href="/manifest.webmanifest">
     <title>Gonzalo Espinosa Hacienda</title>
-  <link rel="stylesheet" href="/styles.css?v=20261118-resumen-comprador-v20">
+    <link rel="stylesheet" href="/styles.css?v=estado-cuenta-por-operacion">
   </head>
   <body>
     <section class="login-screen" id="login-screen" hidden>
@@ -2211,6 +2211,7 @@
               Reporte para PDF
               <select id="cc-report-type">
                 <option value="SALDOS">Estado de cuenta completo</option>
+                <option value="OPERACIONES">Estado por operacion</option>
                 <option value="VENCIMIENTOS">Vencimientos pendientes</option>
                 <option value="PENDIENTES">Movimientos pendientes</option>
               </select>
@@ -2487,24 +2488,17 @@
             </form>
             <p class="form-message" role="status" id="cc-commission-credit-message"></p>
           </section>
-          <div class="table-wrap compact-table">
+          <div class="panel-head" id="cc-layout-toolbar">
+            <h3>Detalle de cuenta</h3>
+            <label>Detalle<select id="cc-account-layout"><option value="MOVIMIENTOS">Por movimiento</option><option value="OPERACIONES">Por operacion</option></select></label>
+          </div>
+          <div class="table-wrap compact-table" id="cc-movement-list">
             <table>
-              <thead>
-                <tr>
-                  <th>Fecha</th>
-                  <th>Vto.</th>
-                  <th>Cliente</th>
-                  <th>Concepto</th>
-                  <th>Comprobante</th>
-                  <th>Operacion</th>
-                  <th>Importe</th>
-                  <th>Estado</th>
-                  <th>Acciones</th>
-                </tr>
-              </thead>
+              <thead><tr><th>Fecha</th><th>Vto.</th><th>Cliente</th><th>Concepto</th><th>Comprobante</th><th>Operacion</th><th>Importe</th><th>Estado</th><th>Acciones</th></tr></thead>
               <tbody id="cc-movements-body"></tbody>
             </table>
           </div>
+          <div id="cc-operation-list" hidden></div>
         </div>
         </div>
 
@@ -3014,7 +3008,7 @@
       </section>
     </main>
 
-  <script src="/app.js?v=estado-cuenta-cabezas-importe-original"></script>
+  <script src="/app.js?v=estado-cuenta-por-operacion"></script>
   </body>
 </html>
 

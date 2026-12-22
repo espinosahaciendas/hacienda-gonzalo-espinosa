@@ -6785,8 +6785,15 @@ function renderCuentaCorriente() {
     : "Ordenados por fecha de vencimiento.";
 
   const imputationsByMovement = currentAccountImputationsByMovement();
+  const operationsLayout = viewMode === "CLIENTE" && $("#cc-account-layout").value === "OPERACIONES";
+  $("#cc-layout-toolbar").hidden = viewMode !== "CLIENTE";
+  $("#cc-movement-list").hidden = operationsLayout;
+  $("#cc-operation-list").hidden = !operationsLayout;
+  if (operationsLayout) {
+    renderCurrentAccountOperationList(movements, allMovements, words);
+  }
   const operationsWithHeads = new Set();
-  $("#cc-movements-body").innerHTML = movements.length
+  $("#cc-movements-body").innerHTML = operationsLayout ? "" : movements.length
     ? movements.slice(0, 200).map((movement) => {
         const detail = commissionistDetailFromObservation(movement.observacion);
         const payment = movement.paymentId
@@ -8187,6 +8194,150 @@ function currentAccountImputationsByMovement() {
   return result;
 }
 
+function currentAccountBusinessKey(movement) {
+  if (movement.paymentId || movement.estado === "ANULADO" || movement.tipoAjuste || !Number(movement.importe)) return "";
+  const origin = movement.origen;
+  const externalSale = origin === "EXTERNO" && /^venta\b/.test(normalizeSearch(movement.concepto));
+  const id = (origin === "OPERACION" || origin === "FACTURACION_PARCIAL")
+    ? movement.operacion
+    : externalSale ? String(movement.id || "").replace(/-(NETO(?:-\d+)?|IVA|VTO-\d+)$/i, "") : "";
+  return id ? JSON.stringify([normalizeAccountName(movement.cliente), id, Math.sign(Number(movement.importe))]) : "";
+}
+
+function currentAccountBusinessGroups(selected, all, payments, clientWords = []) {
+  const selectedKeys = new Set(selected
+    .filter((movement) => clientWords.every((word) => normalizeSearch(movement.cliente).includes(word)))
+    .map(currentAccountBusinessKey).filter(Boolean));
+  const groups = new Map();
+  for (const movement of all) {
+    const key = currentAccountBusinessKey(movement);
+    if (!key || !selectedKeys.has(key)) continue;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key, id: movement.operacion || movement.comprobante || JSON.parse(key)[1], cliente: movement.cliente,
+        fecha: movement.fecha, heads: 0, original: 0, applied: 0, pending: 0,
+        type: movement.origen === "EXTERNO" || Number(movement.importe) < 0 ? "Venta" : "Compra",
+        counterpart: movement.contraparte || (Number(movement.importe) < 0 ? movement.comprador : movement.vendedor),
+        installments: [], receipts: new Map()
+      });
+    }
+    const group = groups.get(key);
+    group.heads = Math.max(group.heads, Number(movement.cabezasOperacion || 0));
+    group.original += Math.round(Math.abs(Number(movement.importe)) * 100);
+    group.applied += Math.round(Math.abs(Number(movement.importeImputado || 0)) * 100);
+    group.pending += Math.round(Math.abs(Number(movement.importePendiente ?? movement.importe)) * 100);
+    group.installments.push(movement);
+  }
+  const byMovement = new Map();
+  for (const group of groups.values()) {
+    for (const movement of group.installments) byMovement.set(String(movement.id), { group, movement });
+  }
+  for (const payment of payments) {
+    if (payment.anulado || !payment.id) continue;
+    const allApplications = payment.imputaciones || [];
+    for (const item of allApplications) {
+      const match = byMovement.get(String(item.movementId));
+      if (!match || !Number(item.importe)) continue;
+      const { group, movement } = match;
+      if (!group.receipts.has(payment.id)) group.receipts.set(payment.id, { payment, amount: 0, allocations: [] });
+      const receipt = group.receipts.get(payment.id);
+      receipt.amount += Math.round(Math.abs(Number(item.importe)) * 100);
+      receipt.allocations.push({ date: movement.vencimiento || movement.fecha, amount: Math.abs(Number(item.importe)) });
+    }
+  }
+  const dateValue = (value) => parseAnyLocalDate(value)?.getTime() || 0;
+  return [...groups.values()].map((group) => ({
+    ...group,
+    installments: group.installments.sort((a, b) => dateValue(a.vencimiento) - dateValue(b.vencimiento)),
+    receipts: [...group.receipts.values()].sort((a, b) => dateValue(a.payment.fecha) - dateValue(b.payment.fecha))
+  })).sort((a, b) => dateValue(b.fecha) - dateValue(a.fecha) || a.id.localeCompare(b.id, "es"));
+}
+
+function currentAccountBusinessReceiptHtml(receipt, printable) {
+  const { payment } = receipt;
+  const instruments = payment.instrumentos || [];
+  const title = payment.tipo === "COMPENSACION" ? "Aplicacion de saldo" : "Recibo";
+  const reference = [payment.medio, payment.referencia || payment.compensationOriginLabel].filter(Boolean).join(" | ");
+  const allocations = receipt.allocations.map((item) => `${escapeHtml(item.date || "-")} (${moneyValue(item.amount)})`).join(", ");
+  const instrumentTotal = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
+  const fullReceipt = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
+  const shared = (payment.imputaciones || []).length > receipt.allocations.length
+    || (fullReceipt && fullReceipt !== receipt.amount) || (instrumentTotal && instrumentTotal !== receipt.amount);
+  return `<div class="cc-business-receipt">
+    <div class="panel-head"><div><strong>${title} ${escapeHtml(payment.id)} | ${escapeHtml(payment.fecha || "-")}</strong>
+      <div class="subtle">${escapeHtml(reference)}</div></div>
+      <strong>Aplicado a esta operacion: ${moneyValue(receipt.amount / 100)}</strong>
+      ${printable ? "" : `<button type="button" class="small-button" data-cc-business-receipt="${escapeHtml(payment.id)}">Ver comprobante</button>`}
+    </div>
+    <p class="subtle">Vencimientos: ${allocations}</p>
+    ${instruments.length ? `<div class="table-wrap compact-table"><table>
+      <thead><tr><th>Instrumento del recibo</th><th>Fecha / vto.</th><th>Referencia</th><th>Importe del instrumento</th></tr></thead>
+      <tbody>${instruments.map((item) => `<tr><td>${escapeHtml(item.medio || "-")}</td><td>${escapeHtml(item.fecha || "-")}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("")}</tbody>
+    </table></div>${shared ? '<p class="subtle">El detalle de instrumentos corresponde al recibo completo; no esta discriminado por operacion.</p>' : ""}` : ""}
+  </div>`;
+}
+
+function currentAccountBusinessGroupsHtml(groups, { printable = false, opened = new Set() } = {}) {
+  if (!groups.length) return '<p class="subtle">Sin ventas o compras para los filtros aplicados.</p>';
+  return groups.map((group) => {
+    const key = encodeURIComponent(group.key);
+    const heading = `${group.type} | ${group.id}`;
+    const parts = [group.cliente, group.counterpart, group.fecha, group.heads ? `${plainNumberValue(group.heads)} cab.` : ""].filter(Boolean).join(" | ");
+    const otherApplied = Math.max(0, group.applied - group.receipts.reduce((sum, receipt) => sum + receipt.amount, 0));
+    return `<details class="cc-business-operation" data-cc-business-key="${key}"${printable || opened.has(key) ? " open" : ""}>
+      <summary><span><strong>${escapeHtml(heading)}</strong><small>${escapeHtml(parts)}</small></span>
+        <span class="cc-business-amounts"><span>Original <strong>${moneyValue(group.original / 100)}</strong></span>
+          <span>Imputado <strong>${moneyValue(group.applied / 100)}</strong></span>
+          <span>Pendiente <strong>${moneyValue(group.pending / 100)}</strong></span></span>
+      </summary>
+      <div class="cc-business-detail">
+        <h4>Vencimientos</h4>
+        <div class="table-wrap compact-table"><table>
+          <thead><tr><th>Fecha</th><th>Detalle</th><th>Importe original</th><th>Imputado</th><th>Pendiente</th></tr></thead>
+          <tbody>${group.installments.map((item) => `<tr><td>${escapeHtml(item.vencimiento || item.fecha || "-")}</td>
+            <td>${escapeHtml(item.comprobante || "-")}<br><small>${escapeHtml(currentAccountConceptText(item, "CLIENTE"))}</small></td>
+            <td class="amount">${moneyValue(Math.abs(item.importe))}</td><td class="amount">${moneyValue(Math.abs(item.importeImputado || 0))}</td>
+            <td class="amount">${moneyValue(Math.abs(item.importePendiente ?? item.importe))}</td></tr>`).join("")}</tbody>
+        </table></div>
+        <h4>Recibos e imputaciones</h4>
+        ${group.receipts.map((receipt) => currentAccountBusinessReceiptHtml(receipt, printable)).join("")
+          || '<p class="subtle">Sin recibos imputados a esta operacion.</p>'}
+        ${otherApplied ? `<p class="subtle">Otras imputaciones sin recibo en este detalle: ${moneyValue(otherApplied / 100)}</p>` : ""}
+      </div>
+    </details>`;
+  }).join("");
+}
+
+function renderCurrentAccountOperationList(selected, all, clientWords) {
+  const body = $("#cc-operation-list");
+  if (!clientWords.length) {
+    body.innerHTML = '<p class="subtle">Busque un cliente para ver sus operaciones.</p>';
+    return;
+  }
+  const opened = new Set([...body.querySelectorAll("details[open]")].map((item) => item.dataset.ccBusinessKey));
+  const groups = currentAccountBusinessGroups(selected, all, state.cuenta.pagos || [], clientWords);
+  body.innerHTML = currentAccountBusinessGroupsHtml(groups, { opened });
+}
+
+function printCurrentAccountBusinessReport(rows, all, clientWords) {
+  const groups = currentAccountBusinessGroups(rows, all, state.cuenta.pagos || [], clientWords);
+  if (new Set(groups.map((group) => normalizeAccountName(group.cliente))).size > 1) {
+    window.alert("Ingrese el nombre completo del cliente para no mezclar cuentas en el PDF.");
+    return;
+  }
+  const popup = window.open("", "_blank", "width=1100,height=850");
+  if (!popup) return;
+  const client = $("#cc-client-search").value.trim();
+  const title = safePdfTitle("Estado_por_operacion", client);
+  popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+    <style>${currentAccountReportStyles()}
+      .cc-business-operation{border-top:1px solid #cbd7d4;padding-top:8px;margin-top:12px}.cc-business-operation summary{display:flex;justify-content:space-between;gap:12px;list-style:none}.cc-business-operation summary small{display:block}.cc-business-amounts span{margin-left:10px}.cc-business-receipt{margin:8px 0}.cc-business-detail h4{margin-bottom:3px}.subtle{color:#52706b;font-size:10px}tr{break-inside:avoid}
+    </style></head><body><header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div>
+      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}</p></div></header>${currentAccountBusinessGroupsHtml(groups, { printable: true })}
+    <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
+  finishPrintPopup(popup);
+}
+
 function currentAccountImputationRowsHtml(movement, imputations, colspan = 9) {
   if (!imputations?.length) return "";
   const original = Math.abs(Number(movement.importe || 0));
@@ -8352,6 +8503,15 @@ function currentAccountExpenseSummaryRows(rows) {
 function printCurrentAccountReport(forcedType = "") {
   const type = forcedType || $("#cc-report-type").value;
   const filters = getCurrentAccountReportFilters();
+  if (type === "OPERACIONES") {
+    if (filters.viewMode !== "CLIENTE" || !filters.words.length) {
+      window.alert("Seleccione un cliente para generar el estado por operacion.");
+      return;
+    }
+    const all = state.cuenta.movimientos || [];
+    printCurrentAccountBusinessReport(all.filter((movement) => matchesCurrentAccountReportFilters(movement, filters, true, true)), all, filters.words);
+    return;
+  }
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
   const title = type === "SALDOS" ? "Estado de cuenta completo" : type === "VENCIMIENTOS" ? "Estado de cuenta - vencimientos pendientes" : "Estado de cuenta - movimientos pendientes";
@@ -12656,6 +12816,13 @@ async function init() {
     button.addEventListener("click", () => setCurrentAccountTab(button.dataset.ccTab));
   });
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
+  $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
+  $("#cc-operation-list").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cc-business-receipt]");
+    if (!button) return;
+    const payment = (state.cuenta?.pagos || []).find((item) => String(item.id) === button.dataset.ccBusinessReceipt);
+    if (payment) printCurrentAccountReceipt(payment);
+  });
   $("#cc-print-due-report").addEventListener("click", printCurrentAccountDueReport);
   $("#cc-export-calendar").addEventListener("click", exportCurrentAccountCalendar);
   $("#cc-export-calendar-csv").addEventListener("click", exportCurrentAccountCalendarCsv);

@@ -2026,6 +2026,67 @@ label textarea {
   padding: 10px;
 }
 
+.cc-business-operation {
+  border-block-start: 1px solid #cbd7d4;
+}
+
+.cc-business-operation > summary {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(0, 2fr);
+  align-items: center;
+  gap: 10px;
+  padding: 9px 4px 9px 20px;
+  cursor: pointer;
+}
+
+.cc-business-operation > summary::before {
+  content: "";
+  position: absolute;
+  inset: 16px auto auto 5px;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: rotate(-45deg);
+}
+
+.cc-business-operation[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.cc-business-operation > summary small {
+  display: block;
+  margin-top: 3px;
+}
+
+.cc-business-amounts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: 5px 12px;
+}
+
+.cc-business-detail {
+  padding: 0 4px 10px;
+}
+
+.cc-business-receipt {
+  border-inline-start: 2px solid #9aafa9;
+  padding: 6px 0 6px 10px;
+  margin: 8px 0;
+}
+
+@media (max-width: 600px) {
+  .cc-business-operation > summary {
+    grid-template-columns: 1fr;
+  }
+
+  .cc-business-amounts {
+    justify-content: start;
+  }
+}
+
 .cc-internal-row td {
   background: #f5f8fc;
   border-left: 3px solid #8aa7bd;
