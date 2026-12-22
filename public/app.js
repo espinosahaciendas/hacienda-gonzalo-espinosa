@@ -8319,6 +8319,72 @@ function renderCurrentAccountOperationList(selected, all, clientWords) {
   body.innerHTML = currentAccountBusinessGroupsHtml(groups, { opened });
 }
 
+function currentAccountBusinessPendingDetail(item) {
+  if (item.origen === "FACTURACION_PARCIAL") return "Facturacion parcial";
+  if (item.tipoDesglose === "IVA_FISCAL") return "IVA fiscal";
+  return /\befectivo\b/.test(normalizeSearch(item.concepto)) ? "Efectivo" : "Facturado / liquidacion";
+}
+
+function currentAccountBusinessInstrumentLabel(item) {
+  const reference = String(item.referencia || "").trim();
+  if (/^retencion\b/.test(normalizeSearch(reference))) return reference;
+  const medium = String(item.medio || "Instrumento").trim();
+  return reference && normalizeSearch(reference) !== normalizeSearch(medium) ? `${medium} | ${reference}` : medium;
+}
+
+function currentAccountBusinessPrintHtml(groups) {
+  if (!groups.length) return '<p>Sin ventas o compras para los filtros aplicados.</p>';
+  const summaryRows = groups.map((group) => `<tr><td>${escapeHtml(group.fecha || "-")}</td>
+    <td><strong>${escapeHtml(group.id)}</strong> <small>${escapeHtml(group.type)}</small></td>
+    <td>${escapeHtml(group.counterpart || "-")}</td><td class="amount">${group.heads ? plainNumberValue(group.heads) : "-"}</td>
+    <td class="amount">${moneyValue(group.original / 100)}</td><td class="amount">${moneyValue(group.applied / 100)}</td>
+    <td class="amount balance">${moneyValue(group.pending / 100)}</td></tr>`).join("");
+  const sections = groups.map((group) => {
+    const pending = new Map();
+    for (const item of group.installments) {
+      const amount = Math.round(Math.abs(Number(item.importePendiente ?? item.importe)) * 100);
+      if (!amount) continue;
+      const date = item.vencimiento || item.fecha || "-";
+      const concept = currentAccountBusinessPendingDetail(item);
+      const key = JSON.stringify([date, concept]);
+      const entry = pending.get(key) || { date, concept, amount: 0 };
+      entry.amount += amount;
+      pending.set(key, entry);
+    }
+    const pendingLines = [...pending.values()].map((item) =>
+      `<li>${escapeHtml(item.date)} | ${item.concept}: <strong>${moneyValue(item.amount / 100)}</strong></li>`).join("");
+    const receipts = group.receipts.map(({ payment, amount, allocations }) => {
+      const instruments = payment.instrumentos || [];
+      const fullReceipt = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
+      const totalInstruments = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
+      const shared = (payment.imputaciones || []).length > allocations.length
+        || (fullReceipt && fullReceipt !== amount) || (totalInstruments && totalInstruments !== amount);
+      const label = payment.tipo === "COMPENSACION" ? "Aplicacion de saldo" : (payment.medio || "Sin medio informado");
+      const method = instruments.length
+        ? `<ul class="instrument-list">${instruments.map((item) =>
+          `<li>${escapeHtml(currentAccountBusinessInstrumentLabel(item))}${item.fecha ? ` | ${escapeHtml(item.fecha)}` : ""}: <strong>${moneyValue(item.importe)}</strong></li>`).join("")}</ul>`
+        : escapeHtml([label, payment.referencia || payment.compensationOriginLabel].filter(Boolean)
+          .filter((item, index, values) => values.indexOf(item) === index).join(" | "));
+      const dueDates = [...new Set(allocations.map((item) => item.date).filter(Boolean))].join(", ");
+      return `<tr><td>${escapeHtml(payment.fecha || "-")}</td>
+        <td><strong>${escapeHtml(payment.id)}</strong>${dueDates ? `<small>Vto. ${escapeHtml(dueDates)}</small>` : ""}</td>
+        <td>${method}${shared && instruments.length ? '<small>Instrumentos del recibo completo, no asignados por operacion.</small>' : ""}</td>
+        <td class="amount">${moneyValue(amount / 100)}</td></tr>`;
+    }).join("");
+    const otherApplied = Math.max(0, group.applied - group.receipts.reduce((sum, receipt) => sum + receipt.amount, 0));
+    return `<section class="business-print-operation">
+      <h2>${escapeHtml(group.type)} ${escapeHtml(group.id)}${group.counterpart ? ` | ${escapeHtml(group.counterpart)}` : ""}</h2>
+      <p><strong>Que queda pendiente:</strong>${pendingLines ? "" : " Nada."}</p>${pendingLines ? `<ul class="due-list">${pendingLines}</ul>` : ""}
+      ${receipts ? `<table><thead><tr><th>Fecha del recibo</th><th>Recibo / Vto. aplicado</th><th>Como se pago / Retenciones</th><th>Aplicado a la operacion</th></tr></thead><tbody>${receipts}</tbody></table>`
+        : '<p>Sin recibos aplicados.</p>'}
+      ${otherApplied ? `<p>Otras imputaciones sin recibo en este detalle: <strong>${moneyValue(otherApplied / 100)}</strong>.</p>` : ""}
+    </section>`;
+  }).join("");
+  return `<section class="business-print-summary"><h2>Resumen por venta o compra</h2>
+    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Pendiente</th></tr></thead><tbody>${summaryRows}</tbody></table>
+  </section>${sections}`;
+}
+
 function printCurrentAccountBusinessReport(rows, all, clientWords) {
   const groups = currentAccountBusinessGroups(rows, all, state.cuenta.pagos || [], clientWords);
   if (new Set(groups.map((group) => normalizeAccountName(group.cliente))).size > 1) {
@@ -8328,12 +8394,17 @@ function printCurrentAccountBusinessReport(rows, all, clientWords) {
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
   const client = $("#cc-client-search").value.trim();
-  const title = safePdfTitle("Estado_por_operacion", client);
+  const keyword = $("#cc-keyword-filter")?.value.trim();
+  const title = safePdfTitle("Estado_por_operacion", client, keyword);
   popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
     <style>${currentAccountReportStyles()}
-      .cc-business-operation{border-top:1px solid #cbd7d4;padding-top:8px;margin-top:12px}.cc-business-operation summary{display:flex;justify-content:space-between;gap:12px;list-style:none}.cc-business-operation summary small{display:block}.cc-business-amounts span{margin-left:10px}.cc-business-receipt{margin:8px 0}.cc-business-detail h4{margin-bottom:3px}.subtle{color:#52706b;font-size:10px}tr{break-inside:avoid}
+      body{font-size:11px}header img{width:52px;height:52px}header{padding-bottom:6px}h1{font-size:18px}h2{font-size:13px;margin-top:10px}
+      table{font-size:10px;margin-top:5px}th,td{padding:4px 6px}.balance{background:#eef5f2}
+      .business-print-operation{margin-top:12px;border-top:1px solid #cbd7d4;break-inside:avoid}.business-print-operation h2{break-after:avoid}
+      .business-print-operation small{display:block;color:#52706b;margin-top:2px}.business-print-summary{break-inside:avoid}
+      .instrument-list,.due-list{margin:0;padding-left:15px}.instrument-list li,.due-list li{margin:0 0 2px}tr{break-inside:avoid}
     </style></head><body><header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div>
-      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}</p></div></header>${currentAccountBusinessGroupsHtml(groups, { printable: true })}
+      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}${keyword ? ` | Filtro: ${escapeHtml(keyword)}` : ""}</p></div></header>${currentAccountBusinessPrintHtml(groups)}
     <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
   finishPrintPopup(popup);
 }
