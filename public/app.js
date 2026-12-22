@@ -8005,31 +8005,8 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
       ? []
       : [{ medio: payment.medio, fecha: payment.fecha, referencia: payment.referencia, importe: payment.importe }];
   const imputations = payment.imputaciones || [];
-  const isDiscountImputation = (item) => {
-    const text = normalizeSearch(`${item.concepto || ""} ${item.comprobante || ""} ${item.movementId || ""}`);
-    const movementId = normalizeSearch(item.movementId || "");
-    if (payment.tipo === "COMPENSACION") {
-      const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
-      return originalSigned > 0;
-    }
-    if (payment.tipo === "PAGO" && (movementId.includes("vendedor-fact") || movementId.includes("vendedor-efec") || movementId.includes("fp-vendedor"))) return false;
-    if (payment.tipo === "COBRO" && (movementId.includes("comprador-fact") || movementId.includes("comprador-efec") || movementId.includes("fp-comprador"))) return false;
-    const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
-    if (originalSigned) return payment.tipo === "PAGO" ? originalSigned > 0 : originalSigned < 0;
-    if (text.includes("comisionista")) return false;
-    return text.includes("comision") ||
-      text.includes("descuento") ||
-      text.includes("retencion") ||
-      text.includes("gasto") ||
-      text.includes("guia") ||
-      text.includes("dte") ||
-      text.includes("flete") ||
-      text.includes("pesada") ||
-      text.includes("vacunacion") ||
-      text.includes("veterinario");
-  };
-  const paidImputations = imputations.filter((item) => !isDiscountImputation(item));
-  const discountImputations = imputations.filter(isDiscountImputation);
+  const paidImputations = imputations.filter((item) => !currentAccountIsDiscountImputation(payment, item));
+  const discountImputations = imputations.filter((item) => currentAccountIsDiscountImputation(payment, item));
   const paidTotal = paidImputations.reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const discountTotal = discountImputations.reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const instrumentTotal = instruments.reduce((sum, item) => sum + Number(item.importe || 0), 0);
@@ -8194,6 +8171,30 @@ function currentAccountImputationsByMovement() {
   return result;
 }
 
+function currentAccountIsDiscountImputation(payment, item) {
+  const text = normalizeSearch(`${item.concepto || ""} ${item.comprobante || ""} ${item.movementId || ""}`);
+  const movementId = normalizeSearch(item.movementId || "");
+  if (payment.tipo === "COMPENSACION") {
+    const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
+    return originalSigned > 0;
+  }
+  if (payment.tipo === "PAGO" && (movementId.includes("vendedor-fact") || movementId.includes("vendedor-efec") || movementId.includes("fp-vendedor"))) return false;
+  if (payment.tipo === "COBRO" && (movementId.includes("comprador-fact") || movementId.includes("comprador-efec") || movementId.includes("fp-comprador"))) return false;
+  const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
+  if (originalSigned) return payment.tipo === "PAGO" ? originalSigned > 0 : originalSigned < 0;
+  if (text.includes("comisionista")) return false;
+  return text.includes("comision") ||
+    text.includes("descuento") ||
+    text.includes("retencion") ||
+    text.includes("gasto") ||
+    text.includes("guia") ||
+    text.includes("dte") ||
+    text.includes("flete") ||
+    text.includes("pesada") ||
+    text.includes("vacunacion") ||
+    text.includes("veterinario");
+}
+
 function currentAccountBusinessKey(movement) {
   if (movement.paymentId || movement.estado === "ANULADO" || movement.tipoAjuste || !Number(movement.importe)) return "";
   const origin = movement.origen;
@@ -8229,17 +8230,31 @@ function currentAccountBusinessGroups(selected, all, payments, clientWords = [])
     group.installments.push(movement);
   }
   const byMovement = new Map();
+  const accountMovements = new Map(all.map((movement) => [String(movement.id), movement]));
   for (const group of groups.values()) {
     for (const movement of group.installments) byMovement.set(String(movement.id), { group, movement });
   }
   for (const payment of payments) {
     if (payment.anulado || !payment.id) continue;
     const allApplications = payment.imputaciones || [];
+    const discounts = ["PAGO", "COBRO"].includes(payment.tipo)
+      ? allApplications.filter((item) => currentAccountIsDiscountImputation(payment, item)).map((item) => {
+          const movement = accountMovements.get(String(item.movementId));
+          return {
+            description: item.concepto || movement?.concepto || item.comprobante || "Descuento",
+            operation: movement?.operacion || "",
+            amount: Math.abs(Number(item.importe || 0))
+          };
+        }).filter((item) => item.amount > 0)
+      : [];
     for (const item of allApplications) {
       const match = byMovement.get(String(item.movementId));
       if (!match || !Number(item.importe)) continue;
       const { group, movement } = match;
-      if (!group.receipts.has(payment.id)) group.receipts.set(payment.id, { payment, amount: 0, allocations: [] });
+      if (!group.receipts.has(payment.id)) group.receipts.set(payment.id, {
+        payment, amount: 0, allocations: [], discounts,
+        nonDiscountCount: allApplications.length - discounts.length, operation: movement.operacion || ""
+      });
       const receipt = group.receipts.get(payment.id);
       receipt.amount += Math.round(Math.abs(Number(item.importe)) * 100);
       receipt.allocations.push({ date: movement.vencimiento || movement.fecha, amount: Math.abs(Number(item.importe)) });
@@ -8253,6 +8268,36 @@ function currentAccountBusinessGroups(selected, all, payments, clientWords = [])
   })).sort((a, b) => dateValue(b.fecha) - dateValue(a.fecha) || a.id.localeCompare(b.id, "es"));
 }
 
+function currentAccountBusinessDiscountTotal(receipt) {
+  return (receipt.discounts || []).reduce((sum, item) => sum + Math.round(item.amount * 100), 0);
+}
+
+function currentAccountBusinessReceiptIsShared(receipt, instrumentTotal) {
+  const { payment } = receipt;
+  const net = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
+  const discounts = currentAccountBusinessDiscountTotal(receipt);
+  const differentAmount = (amount) => amount && amount !== receipt.amount && amount + discounts !== receipt.amount;
+  return (receipt.nonDiscountCount ?? (payment.imputaciones || []).length) > receipt.allocations.length
+    || differentAmount(net) || differentAmount(instrumentTotal);
+}
+
+function currentAccountBusinessDiscountHtml(receipt) {
+  if (!receipt.discounts?.length) return "";
+  const discounts = receipt.discounts.map((item) => {
+    const operation = item.operation && item.operation !== receipt.operation
+      ? ` | Otra operacion: ${item.operation}` : "";
+    return `<li>${escapeHtml(item.description + operation)}: <strong>${moneyValue(item.amount)}</strong></li>`;
+  }).join("");
+  return `<div><strong>Descuentos del recibo: ${moneyValue(currentAccountBusinessDiscountTotal(receipt) / 100)}</strong>
+    <ul class="instrument-list">${discounts}</ul></div>`;
+}
+
+function currentAccountBusinessNetLabel(payment) {
+  if (payment.tipo === "COMPENSACION") return "Aplicacion de saldo";
+  const medium = payment.medio || "Sin medio informado";
+  return normalizeSearch(medium) === "efectivo" && payment.tipo === "PAGO" ? "Efectivo entregado" : medium;
+}
+
 function currentAccountBusinessReceiptHtml(receipt, printable) {
   const { payment } = receipt;
   const instruments = payment.instrumentos || [];
@@ -8260,9 +8305,7 @@ function currentAccountBusinessReceiptHtml(receipt, printable) {
   const reference = [payment.medio, payment.referencia || payment.compensationOriginLabel].filter(Boolean).join(" | ");
   const allocations = receipt.allocations.map((item) => `${escapeHtml(item.date || "-")} (${moneyValue(item.amount)})`).join(", ");
   const instrumentTotal = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
-  const fullReceipt = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
-  const shared = (payment.imputaciones || []).length > receipt.allocations.length
-    || (fullReceipt && fullReceipt !== receipt.amount) || (instrumentTotal && instrumentTotal !== receipt.amount);
+  const shared = currentAccountBusinessReceiptIsShared(receipt, instrumentTotal);
   return `<div class="cc-business-receipt">
     <div class="panel-head"><div><strong>${title} ${escapeHtml(payment.id)} | ${escapeHtml(payment.fecha || "-")}</strong>
       <div class="subtle">${escapeHtml(reference)}</div></div>
@@ -8273,7 +8316,9 @@ function currentAccountBusinessReceiptHtml(receipt, printable) {
     ${instruments.length ? `<div class="table-wrap compact-table"><table>
       <thead><tr><th>Instrumento del recibo</th><th>Fecha / vto.</th><th>Referencia</th><th>Importe del instrumento</th></tr></thead>
       <tbody>${instruments.map((item) => `<tr><td>${escapeHtml(item.medio || "-")}</td><td>${escapeHtml(item.fecha || "-")}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("")}</tbody>
-    </table></div>${shared ? '<p class="subtle">El detalle de instrumentos corresponde al recibo completo; no esta discriminado por operacion.</p>' : ""}` : ""}
+    </table></div>${shared ? '<p class="subtle">El detalle de instrumentos corresponde al recibo completo; no esta discriminado por operacion.</p>' : ""}`
+      : receipt.discounts?.length && payment.importe ? `<p>${escapeHtml(currentAccountBusinessNetLabel(payment))}: <strong>${moneyValue(payment.importe)}</strong></p>` : ""}
+    ${currentAccountBusinessDiscountHtml(receipt)}
   </div>`;
 }
 
@@ -8334,12 +8379,7 @@ function currentAccountBusinessInstrumentLabel(item) {
 
 function currentAccountBusinessPrintHtml(groups) {
   if (!groups.length) return '<p>Sin ventas o compras para los filtros aplicados.</p>';
-  const summaryRows = groups.map((group) => `<tr><td>${escapeHtml(group.fecha || "-")}</td>
-    <td><strong>${escapeHtml(group.id)}</strong> <small>${escapeHtml(group.type)}</small></td>
-    <td>${escapeHtml(group.counterpart || "-")}</td><td class="amount">${group.heads ? plainNumberValue(group.heads) : "-"}</td>
-    <td class="amount">${moneyValue(group.original / 100)}</td><td class="amount">${moneyValue(group.applied / 100)}</td>
-    <td class="amount balance">${moneyValue(group.pending / 100)}</td></tr>`).join("");
-  const sections = groups.map((group) => {
+  const summaries = groups.map((group) => {
     const pending = new Map();
     for (const item of group.installments) {
       const amount = Math.round(Math.abs(Number(item.importePendiente ?? item.importe)) * 100);
@@ -8351,37 +8391,49 @@ function currentAccountBusinessPrintHtml(groups) {
       entry.amount += amount;
       pending.set(key, entry);
     }
-    const pendingLines = [...pending.values()].map((item) =>
+    const pendingItems = [...pending.values()];
+    const pendingCash = pendingItems.reduce((sum, item) => sum + (item.concept === "Efectivo" ? item.amount : 0), 0);
+    return { group, pendingItems, pendingCash };
+  });
+  const summaryRows = summaries.map(({ group, pendingCash }) => `<tr><td>${escapeHtml(group.fecha || "-")}</td>
+    <td><strong>${escapeHtml(group.id)}</strong> <small>${escapeHtml(group.type)}</small></td>
+    <td>${escapeHtml(group.counterpart || "-")}</td><td class="amount">${group.heads ? plainNumberValue(group.heads) : "-"}</td>
+    <td class="amount">${moneyValue(group.original / 100)}</td><td class="amount">${moneyValue(group.applied / 100)}</td>
+    <td class="amount">${moneyValue((group.pending - pendingCash) / 100)}</td>
+    <td class="amount">${moneyValue(pendingCash / 100)}</td>
+    <td class="amount balance">${moneyValue(group.pending / 100)}</td></tr>`).join("");
+  const sections = summaries.map(({ group, pendingItems }) => {
+    const pendingLines = pendingItems.map((item) =>
       `<li>${escapeHtml(item.date)} | ${item.concept}: <strong>${moneyValue(item.amount / 100)}</strong></li>`).join("");
-    const receipts = group.receipts.map(({ payment, amount, allocations }) => {
+    const receipts = group.receipts.map((receipt) => {
+      const { payment, amount, allocations } = receipt;
       const instruments = payment.instrumentos || [];
-      const fullReceipt = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
       const totalInstruments = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
-      const shared = (payment.imputaciones || []).length > allocations.length
-        || (fullReceipt && fullReceipt !== amount) || (totalInstruments && totalInstruments !== amount);
-      const label = payment.tipo === "COMPENSACION" ? "Aplicacion de saldo" : (payment.medio || "Sin medio informado");
+      const shared = currentAccountBusinessReceiptIsShared(receipt, totalInstruments);
+      const label = currentAccountBusinessNetLabel(payment);
       const method = instruments.length
         ? `<ul class="instrument-list">${instruments.map((item) =>
           `<li>${escapeHtml(currentAccountBusinessInstrumentLabel(item))}${item.fecha ? ` | ${escapeHtml(item.fecha)}` : ""}: <strong>${moneyValue(item.importe)}</strong></li>`).join("")}</ul>`
-        : escapeHtml([label, payment.referencia || payment.compensationOriginLabel].filter(Boolean)
-          .filter((item, index, values) => values.indexOf(item) === index).join(" | "));
+        : payment.tipo !== "COMPENSACION" && payment.importe
+          ? `${escapeHtml(label)}: <strong>${moneyValue(payment.importe)}</strong>${shared ? '<small>Importe neto del recibo completo.</small>' : ""}`
+          : escapeHtml([label, payment.referencia || payment.compensationOriginLabel].filter(Boolean).join(" | "));
       const dueDates = [...new Set(allocations.map((item) => item.date).filter(Boolean))].join(", ");
       return `<tr><td>${escapeHtml(payment.fecha || "-")}</td>
         <td><strong>${escapeHtml(payment.id)}</strong>${dueDates ? `<small>Vto. ${escapeHtml(dueDates)}</small>` : ""}</td>
-        <td>${method}${shared && instruments.length ? '<small>Instrumentos del recibo completo, no asignados por operacion.</small>' : ""}</td>
+        <td>${method}${shared && instruments.length ? '<small>Instrumentos del recibo completo, no asignados por operacion.</small>' : ""}${currentAccountBusinessDiscountHtml(receipt)}</td>
         <td class="amount">${moneyValue(amount / 100)}</td></tr>`;
     }).join("");
     const otherApplied = Math.max(0, group.applied - group.receipts.reduce((sum, receipt) => sum + receipt.amount, 0));
     return `<section class="business-print-operation">
       <h2>${escapeHtml(group.type)} ${escapeHtml(group.id)}${group.counterpart ? ` | ${escapeHtml(group.counterpart)}` : ""}</h2>
       <p><strong>Que queda pendiente:</strong>${pendingLines ? "" : " Nada."}</p>${pendingLines ? `<ul class="due-list">${pendingLines}</ul>` : ""}
-      ${receipts ? `<table><thead><tr><th>Fecha del recibo</th><th>Recibo / Vto. aplicado</th><th>Como se pago / Retenciones</th><th>Aplicado a la operacion</th></tr></thead><tbody>${receipts}</tbody></table>`
+      ${receipts ? `<table><thead><tr><th>Fecha del recibo</th><th>Recibo / Vto. aplicado</th><th>Como se pago / Descuentos</th><th>Aplicado a la operacion</th></tr></thead><tbody>${receipts}</tbody></table>`
         : '<p>Sin recibos aplicados.</p>'}
       ${otherApplied ? `<p>Otras imputaciones sin recibo en este detalle: <strong>${moneyValue(otherApplied / 100)}</strong>.</p>` : ""}
     </section>`;
   }).join("");
   return `<section class="business-print-summary"><h2>Resumen por venta o compra</h2>
-    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Pendiente</th></tr></thead><tbody>${summaryRows}</tbody></table>
+    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Liquidaci&oacute;n<br>pendiente</th><th>Efectivo<br>pendiente</th><th class="balance">Total<br>pendiente</th></tr></thead><tbody>${summaryRows}</tbody></table>
   </section>${sections}`;
 }
 
