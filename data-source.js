@@ -536,6 +536,7 @@ function pushMovement(list, movement) {
     comprador: movement.comprador || "",
     consignataria: movement.consignataria || "",
     liquidacionConsignatariaA: movement.liquidacionConsignatariaA || "",
+    parteLiquidadaVencimiento: movement.parteLiquidadaVencimiento || "",
     tipoOperacion: movement.tipoOperacion || "",
     destinoOperacion: movement.destinoOperacion || "",
     consignatariaCuenta: Boolean(movement.consignatariaCuenta),
@@ -769,6 +770,7 @@ function buildOperationAccountMovements(operation, options = {}) {
         consignataria: operationConsignee,
         tipoOperacion: operation.tipo || draft.tipo || "",
         destinoOperacion: operation.destino || draft.destino || "",
+        parteLiquidadaVencimiento: operationConsignee ? settledByConsignee : "",
         consignatariaCuenta: consigneeAppliesToRole(role),
         tipoAjuste,
         compensableConComision,
@@ -934,6 +936,7 @@ function buildOperationAccountMovements(operation, options = {}) {
           consignataria: operationConsignee,
           tipoOperacion: operation.tipo || draft.tipo || "",
           destinoOperacion: operation.destino || draft.destino || "",
+          parteLiquidadaVencimiento: operationConsignee ? settledByConsignee : "",
           consignatariaCuenta: false,
           importe: sign * Math.abs(Number(item.importe || 0)),
           estado: "PENDIENTE"
