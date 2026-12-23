@@ -10586,12 +10586,24 @@ function optionalInputNumber(selector, fallback) {
   return String(value || "").trim() ? parseMoneyInput(value) : fallback;
 }
 
+function automaticSaleNetKilos(gross, waste) {
+  return commercialRound(Number(gross || 0) * (1 - Number(waste || 0) / 100));
+}
+
+function savedSaleNetKilosInput(net, manual, gross, waste) {
+  if (net == null || net === "") return "";
+  // Older lines only store the result. Preserve values that differ from the automatic calculation.
+  const isManual = manual ?? (Number(net) !== automaticSaleNetKilos(gross, waste));
+  return isManual ? net : "";
+}
+
 function calculateSalePreview() {
   syncFaenaSaleInputs();
   const heads = Number($("#sale-heads").value || 0);
   const grossKg = Number($("#sale-kg-bruto").value || 0);
   const vendWaste = Number($("#sale-desbaste-vend").value || 0);
-  const netVend = optionalInputNumber("#sale-kg-neto-vend", commercialRound(grossKg * (1 - vendWaste / 100)));
+  const automaticNetVend = automaticSaleNetKilos(grossKg, vendWaste);
+  const netVend = optionalInputNumber("#sale-kg-neto-vend", automaticNetVend);
   const usedKgVend = optionalInputNumber("#sale-kg-calc-vend", $("#sale-use-real-kg-vend").checked ? grossKg * (1 - vendWaste / 100) : netVend);
   const averageVend = optionalInputNumber("#sale-prom-used-vend", heads ? usedKgVend / heads : 0);
   const vendBasePrice = parseMoneyInput($("#sale-precio-vend").value);
@@ -10599,19 +10611,22 @@ function calculateSalePreview() {
   const vendAmount = optionalInputNumber("#sale-amount-manual-vend", $("#sale-tipo-precio-vend").value === "CAB" ? heads * vendFinalPrice : usedKgVend * vendFinalPrice);
   const buyerDifferent = $("#sale-buyer-different").checked;
   const compWaste = buyerDifferent ? Number($("#sale-desbaste-comp").value || 0) : vendWaste;
-  const compKg = buyerDifferent ? optionalInputNumber("#sale-kg-comp", commercialRound(grossKg * (1 - compWaste / 100))) : netVend;
+  const automaticNetComp = automaticSaleNetKilos(grossKg, compWaste);
+  const compKg = buyerDifferent ? optionalInputNumber("#sale-kg-comp", automaticNetComp) : netVend;
   const usedKgComp = buyerDifferent ? optionalInputNumber("#sale-kg-calc-comp", $("#sale-use-real-kg-comp").checked ? grossKg * (1 - compWaste / 100) : compKg) : usedKgVend;
   const averageComp = buyerDifferent ? optionalInputNumber("#sale-prom-used-comp", heads ? usedKgComp / heads : 0) : averageVend;
   const compType = buyerDifferent ? $("#sale-tipo-precio-comp").value : $("#sale-tipo-precio-vend").value;
   const compBasePrice = buyerDifferent ? parseMoneyInput($("#sale-precio-comp").value) : vendBasePrice;
   const compFinalPrice = buyerDifferent ? optionalInputNumber("#sale-final-price-manual-comp", Math.max(compBasePrice + (compType === "CAB" ? 0 : tabDelta($("#sale-tab-comp").value, averageComp)), 0)) : vendFinalPrice;
   const compAmount = buyerDifferent ? optionalInputNumber("#sale-amount-manual-comp", compType === "CAB" ? heads * compFinalPrice : usedKgComp * compFinalPrice) : vendAmount;
-  return { averageVend, averageComp, vendFinalPrice, compFinalPrice, vendAmount, compAmount };
+  return { automaticNetVend, automaticNetComp, averageVend, averageComp, vendFinalPrice, compFinalPrice, vendAmount, compAmount };
 }
 
 function renderSalePreview() {
   syncSaleMode();
   const calc = calculateSalePreview();
+  $("#sale-kg-neto-vend").placeholder = calc.automaticNetVend ? `${plainNumberValue(calc.automaticNetVend)} kg (auto.)` : "Automatico";
+  $("#sale-kg-comp").placeholder = calc.automaticNetComp ? `${plainNumberValue(calc.automaticNetComp)} kg (auto.)` : "Automatico";
   $("#sale-prom-vend").value = `${calc.averageVend.toFixed(2).replace(".", ",")} kgs/cab`;
   $("#sale-prom-comp").value = `${calc.averageComp.toFixed(2).replace(".", ",")} kgs/cab`;
   $("#sale-precio-final-vend").value = moneyValue(calc.vendFinalPrice);
@@ -11845,7 +11860,7 @@ function fillSaleLineForm(line) {
   $("#sale-heads").value = line.cabezas || "";
   $("#sale-kg-bruto").value = line.kgBruto || "";
   $("#sale-desbaste-vend").value = line.desbasteVend || "0";
-  $("#sale-kg-neto-vend").value = line.kgNetoVend || "";
+  $("#sale-kg-neto-vend").value = savedSaleNetKilosInput(line.kgNetoVend, line.kgNetoVendManual, line.kgBruto, line.desbasteVend);
   $("#sale-tipo-precio-vend").value = line.tipoPrecioVend || "KG";
   $("#sale-precio-vend").value = line.precioVend || "";
   $("#sale-tab-vend").value = line.tabVend || "";
@@ -11858,7 +11873,9 @@ function fillSaleLineForm(line) {
   $("#sale-buyer-different").checked = Boolean(line.compradorDiferente);
   $("#sale-buyer-different-faena").checked = Boolean(line.compradorDiferente);
   $("#sale-desbaste-comp").value = line.desbasteComp || "0";
-  $("#sale-kg-comp").value = line.kgComp || "";
+  $("#sale-kg-comp").value = line.compradorDiferente
+    ? savedSaleNetKilosInput(line.kgComp, line.kgCompManual, line.kgBruto, line.desbasteComp)
+    : "";
   $("#sale-tipo-precio-comp").value = line.tipoPrecioComp || "KG";
   $("#sale-precio-comp").value = line.precioComp || "";
   $("#sale-tab-comp").value = line.tabComp || "";
