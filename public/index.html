@@ -2233,11 +2233,11 @@
             <label>Buscar cliente / consignataria<input id="cc-client-search" list="cc-client-list" autocomplete="off" placeholder="Escribir razon social, CUIT o concepto"></label>
             <label>Palabra clave dentro de la cuenta<input id="cc-keyword-filter" autocomplete="off" placeholder="Comprobante, concepto, 75 cabezas"></label>
             <label>Estado<select id="cc-status-filter"><option value="TODOS">Todos</option><option value="PENDIENTE">Pendientes</option><option value="PARCIAL">Parciales</option><option value="IMPUTADO">Imputados</option><option value="ANULADO">Anulados</option></select></label>
-            <label>Concepto<select id="cc-concept-filter"><option value="TODOS">Todos</option><option value="COMISION">Comisiones pendientes</option><option value="COBRO_CONSIGNATARIA" hidden disabled>A recibir de la consignataria</option></select></label>
+            <label>Concepto<select id="cc-concept-filter"><option value="TODOS">Todos</option><option value="EFECTIVO">Solo efectivo</option><option value="COMISION">Comisiones pendientes</option><option value="COBRO_CONSIGNATARIA" hidden disabled>A recibir de la consignataria</option></select></label>
             <label>Tipo de operacion<select id="cc-operation-type-filter"><option value="TODOS">Todas</option><option value="DIRECTA">Directas</option><option value="CONSIGNADA">Consignadas</option></select></label>
             <label>Vencimiento<select id="cc-due-filter"><option value="TODOS">Todos</option><option value="VENCIDOS">Vencidos</option><option value="7">Proximos 7 dias</option><option value="15">Proximos 15 dias</option><option value="30">Proximos 30 dias</option></select></label>
-            <label>Fecha desde<input id="cc-date-from" type="date"></label>
-            <label>Fecha hasta<input id="cc-date-to" type="date"></label>
+            <label>Fecha de operación desde<input id="cc-date-from" type="date"></label>
+            <label>Fecha de operación hasta<input id="cc-date-to" type="date"></label>
             <label>Cuenta asociada<input id="cc-associated-account-filter" list="cc-associated-account-list" autocomplete="off" placeholder="Ej.: Pedro Alonso"></label>
             <label>Tipo de origen<input id="cc-origin-type-filter" list="cc-origin-type-list" autocomplete="off" placeholder="Ej.: Remate, venta, adelanto"></label>
           </div>
@@ -2525,6 +2525,8 @@
           <div class="form-grid cc-filters">
             <label>Vencimientos desde<input id="cc-due-date-from" type="date"></label>
             <label>Vencimientos hasta<input id="cc-due-date-to" type="date"></label>
+            <label>Estado del vencimiento<select id="cc-due-period-status"><option value="TODOS">Vencidos y por vencer</option><option value="VENCIDOS">Solo vencidos</option><option value="A_VENCER">Hoy y por vencer</option></select></label>
+            <label class="check-field"><input type="checkbox" id="cc-due-cash-only"> Solo efectivo</label>
           </div>
           <div class="table-wrap compact-table">
             <table>
@@ -3046,7 +3048,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=actualizar-cuenta-corriente"></script>
+  <script src="/app.js?v=vencimientos-rango-efectivo"></script>
   </body>
 </html>
 

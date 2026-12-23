@@ -6088,6 +6088,13 @@ function isPriceDifferenceCommissionAdjustment(movement) {
   return String(movement?.tipoAjuste || "").toUpperCase() === "DIFERENCIA_PRECIO_COMISION";
 }
 
+function isCurrentAccountCashBalance(movement) {
+  const origin = String(movement.origen || "").toUpperCase();
+  const concept = normalizeSearch(movement.concepto);
+  return ["OPERACION", "EXTERNO"].includes(origin) && !movement.paymentId && !movement.tipoAjuste
+    && /\befectivo\b/.test(concept) && !/\bcomision(?:es)?\b/.test(concept);
+}
+
 function commissionPriceAdjustmentBreakdownRow(movement, colspan = 9) {
   if (String(movement?.tipoDesglose || "").toUpperCase() !== "COMISION_VENDEDOR_TOTAL") return "";
   const total = Number(movement.comisionTotal || movement.importe || 0);
@@ -6791,6 +6798,9 @@ function renderCuentaCorriente() {
   buyerReceivableOption.hidden = buyerReceivableOption.disabled = viewMode !== "CONSIGNATARIA";
   if (buyerReceivableOption.disabled && conceptSelect.value === "COBRO_CONSIGNATARIA") conceptSelect.value = "TODOS";
   const conceptFilter = conceptSelect.value;
+  const cashOnly = $("#cc-due-cash-only");
+  cashOnly.checked = conceptFilter === "EFECTIVO";
+  const dueStatus = $("#cc-due-period-status").value;
   const operationTypeFilter = $("#cc-operation-type-filter")?.value || "TODOS";
   const dueFilter = $("#cc-due-filter").value;
   const dateFrom = parseInputDate($("#cc-date-from").value);
@@ -6813,6 +6823,7 @@ function renderCuentaCorriente() {
     if (!matchesEntity) return false;
     if (!matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter)) return false;
     if (conceptFilter === "COBRO_CONSIGNATARIA" && !isConsigneeBuyerReceivable(movement)) return false;
+    if (conceptFilter === "EFECTIVO" && !isCurrentAccountCashBalance(movement)) return false;
     if (conceptFilter === "COMISION") {
       const commissionistSource = viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
       if (!isCommissionPendingMovement(movement, viewMode) || (String(movement.estado || "").toUpperCase() === "IMPUTADO" && !commissionistSource)) return false;
@@ -6930,7 +6941,7 @@ function renderCuentaCorriente() {
       if (Math.abs(Number(movement.importeComision || 0)) <= 0.01) return false;
     } else {
       if (Math.abs(signedPendingAmount(movement)) <= 0.01) return false;
-      if (movement.paymentId) return false;
+      if (movement.paymentId || ["IMPUTADO", "ANULADO"].includes(movement.estado)) return false;
     }
     const matchesEntity = viewMode === "CONSIGNATARIA"
       ? matchesCurrentAccountConsigneeSearch(movement, words, exactConsignee)
@@ -6941,20 +6952,19 @@ function renderCuentaCorriente() {
     if (conceptFilter === "COBRO_CONSIGNATARIA" && (!isConsigneeBuyerReceivable(movement)
       || !matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter))) return false;
     if (conceptFilter === "COMISION" && !isCommissionPendingMovement(movement, viewMode)) return false;
+    if (conceptFilter === "EFECTIVO" && !isCurrentAccountCashBalance(movement)) return false;
     if (!matchesCurrentAccountOperationType(movement, operationTypeFilter)) return false;
     if (!matchesCurrentAccountKeyword(movement, keywordWords)) return false;
     if (associatedAccountFilter && !normalizeSearch(movement.cuentaAsociada || "").includes(associatedAccountFilter)) return false;
     if (originTypeFilter && !normalizeSearch(movement.tipoOrigen || "").includes(originTypeFilter)) return false;
-    if (!matchesCurrentAccountDateRange(movement, dateFrom, dateTo)) return false;
-    if (!dueDateInRange(movement, duePanelRange.from, duePanelRange.to)) return false;
-    return matchesCurrentAccountDueFilter(movement, dueFilter);
+    return matchesCurrentAccountDuePeriod(movement, duePanelRange, dueStatus);
   });
   $("#cc-due-body").innerHTML = due.length
     ? due.slice(0, 80).map((movement) => {
       const amountDisplay = currentAccountMovementAmountForDisplay(movement, null);
       return `
         <tr class="${isCashMovement(movement) ? "movement-cash" : ""} ${isPriceDifferenceCommissionAdjustment(movement) ? "movement-adjustment" : ""}">
-          <td>${escapeHtml(movement.vencimiento || "-")}</td>
+          <td>${escapeHtml(movement.vencimiento || "-")}${currentAccountDueIsOverdue(movement.vencimiento) ? '<br><small class="subtle">Vencido</small>' : ""}</td>
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(currentAccountConceptText(movement, viewMode))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
@@ -8451,6 +8461,7 @@ function matchesCurrentAccountReportFilters(movement, filters, includeDueFilter 
   return matchesEntity
     && (filters.conceptFilter !== "COMISION" || isCommissionPendingMovement(movement, filters.viewMode))
     && (filters.conceptFilter !== "COBRO_CONSIGNATARIA" || (filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)))
+    && (filters.conceptFilter !== "EFECTIVO" || isCurrentAccountCashBalance(movement))
     && matchesCurrentAccountOperationType(movement, filters.operationTypeFilter)
     && matchesCurrentAccountKeyword(movement, filters.keywordWords || [])
     && (!filters.associatedAccount || normalizeSearch(movement.cuentaAsociada || "").includes(filters.associatedAccount))
@@ -8956,6 +8967,10 @@ function currentAccountExpenseSummaryRows(rows) {
 function printCurrentAccountReport(forcedType = "") {
   const type = forcedType || $("#cc-report-type").value;
   const filters = getCurrentAccountReportFilters();
+  if (type === "VENCIMIENTOS") {
+    printCurrentAccountDueReport({ fromDuePanel: true });
+    return;
+  }
   if (type === "OPERACIONES") {
     if (filters.viewMode !== "CLIENTE" || !filters.words.length) {
       window.alert("Seleccione un cliente para generar el estado por operacion.");
@@ -8969,7 +8984,7 @@ function printCurrentAccountReport(forcedType = "") {
   if (!popup) return;
   const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
   const title = buyerReceivablesOnly ? "Pendientes a recibir de la consignataria"
-    : type === "SALDOS" ? "Estado de cuenta completo" : type === "VENCIMIENTOS" ? "Estado de cuenta - vencimientos pendientes" : "Estado de cuenta - movimientos pendientes";
+    : type === "SALDOS" ? "Estado de cuenta completo" : "Estado de cuenta - movimientos pendientes";
   const allMovements = state.cuenta.movimientos || [];
   const rows = allMovements
     .filter((movement) => filters.statusFilter === "ANULADO" ? movement.estado === "ANULADO" : movement.estado !== "ANULADO")
@@ -8979,7 +8994,7 @@ function printCurrentAccountReport(forcedType = "") {
       if (commissionistSource) return !isCommissionistSourceLiquidated(movement);
       return !movement.paymentId && movement.estado !== "IMPUTADO";
     })
-    .filter((movement) => matchesCurrentAccountReportFilters(movement, filters, type === "VENCIMIENTOS" || filters.dueFilter !== "TODOS", filters.statusFilter !== "TODOS"))
+    .filter((movement) => matchesCurrentAccountReportFilters(movement, filters, filters.dueFilter !== "TODOS", filters.statusFilter !== "TODOS"))
     .sort((a, b) => {
       const dateA = parseDisplayDate(type === "SALDOS" ? a.fecha : a.vencimiento)?.getTime() || 0;
       const dateB = parseDisplayDate(type === "SALDOS" ? b.fecha : b.vencimiento)?.getTime() || 0;
@@ -9058,6 +9073,28 @@ function dueDateInRange(movement, from, to) {
   if (from && due < dateOnly(from)) return false;
   if (to && due > dateOnly(to)) return false;
   return true;
+}
+
+function currentAccountDueIsOverdue(value, today = dateOnly(new Date())) {
+  const date = parseDisplayDate(value);
+  return Boolean(date && dateOnly(date) < today);
+}
+
+function matchesCurrentAccountDuePeriod(movement, range, status, today) {
+  if (!dueDateInRange(movement, range.from, range.to)) return false;
+  const overdue = currentAccountDueIsOverdue(movement.vencimiento, today);
+  return status === "VENCIDOS" ? overdue : status === "A_VENCER" ? !overdue : true;
+}
+
+function currentAccountCashDueTotals(rows, today) {
+  const totals = { overdue: { collect: 0, pay: 0 }, upcoming: { collect: 0, pay: 0 } };
+  for (const row of rows) {
+    const amount = Math.round(signedPendingAmount(row) * 100);
+    const bucket = currentAccountDueIsOverdue(row.vencimiento, today) ? totals.overdue : totals.upcoming;
+    if (amount > 0) bucket.collect += amount;
+    else bucket.pay -= amount;
+  }
+  return totals;
 }
 
 function getCurrentAccountDuePanelRange() {
@@ -9151,17 +9188,19 @@ function printCurrentAccountDueReport(options = {}) {
       }
     : currentFilters;
   const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
+  const cashOnly = filters.conceptFilter === "EFECTIVO";
   const quickRange = dueReportQuickRange(options.range);
   const hasForcedRange = Boolean(quickRange.dateFrom || quickRange.dateTo);
   const customRange = options.customRange || {};
   const hasCustomRange = Boolean(customRange.from || customRange.to);
   const panelRange = getCurrentAccountDuePanelRange();
+  const panelStatus = options.fromDuePanel ? $("#cc-due-period-status").value : "TODOS";
   const hasPanelRange = Boolean(panelRange.from || panelRange.to);
   const effectiveFilters = {
     ...filters,
-    dateFrom: quickRange.dateFrom || customRange.from || panelRange.from || filters.dateFrom,
-    dateTo: quickRange.dateTo || customRange.to || panelRange.to || filters.dateTo,
-    dueFilter: (hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS"
+    dateFrom: options.fromDuePanel ? panelRange.from : quickRange.dateFrom || customRange.from || panelRange.from || filters.dateFrom,
+    dateTo: options.fromDuePanel ? panelRange.to : quickRange.dateTo || customRange.to || panelRange.to || filters.dateTo,
+    dueFilter: (options.fromDuePanel || hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS"
       : !buyerReceivablesOnly && filters.dueFilter === "TODOS" && !filters.dateFrom && !filters.dateTo ? "7" : filters.dueFilter
   };
   const baseFilters = { ...effectiveFilters, dateFrom: null, dateTo: null };
@@ -9174,8 +9213,9 @@ function printCurrentAccountDueReport(options = {}) {
     })
     .filter((movement) => String(movement.origen || "").toUpperCase() !== "COMISION")
     .filter((movement) => filters.viewMode !== "COMISIONISTA" || !isCommissionistSourceOperation(movement) || !isCommissionistSourceLiquidated(movement))
-    .filter((movement) => matchesCurrentAccountReportFilters(movement, baseFilters, true, filters.statusFilter !== "TODOS"))
-    .filter((movement) => dueDateInRange(movement, effectiveFilters.dateFrom, effectiveFilters.dateTo))
+    .filter((movement) => matchesCurrentAccountReportFilters(movement, baseFilters, true,
+      options.fromDuePanel ? buyerReceivablesOnly && filters.statusFilter !== "TODOS" : filters.statusFilter !== "TODOS"))
+    .filter((movement) => matchesCurrentAccountDuePeriod(movement, { from: effectiveFilters.dateFrom, to: effectiveFilters.dateTo }, panelStatus))
     .sort((a, b) => {
       const dateA = parseDisplayDate(a.vencimiento)?.getTime() || 0;
       const dateB = parseDisplayDate(b.vencimiento)?.getTime() || 0;
@@ -9244,8 +9284,14 @@ function printCurrentAccountDueReport(options = {}) {
   const customPeriodLabel = dueReportRangeLabel(customRange);
   const periodLabel = effectiveFilters.dateFrom || effectiveFilters.dateTo
     ? `${effectiveFilters.dateFrom ? formatDisplayDate(effectiveFilters.dateFrom) : "inicio"} a ${effectiveFilters.dateTo ? formatDisplayDate(effectiveFilters.dateTo) : "fin"}`
-    : effectiveFilters.dueFilter === "7" ? "Proximos 7 dias" : $("#cc-due-filter option:checked").textContent;
+    : options.fromDuePanel ? "Todos los vencimientos" : effectiveFilters.dueFilter === "7" ? "Proximos 7 dias" : $("#cc-due-filter option:checked").textContent;
   const finalPeriodLabel = quickRange.label || customPeriodLabel || panelPeriodLabel || periodLabel;
+  const dueStatusLabel = panelStatus === "VENCIDOS" ? "Vencidos" : panelStatus === "A_VENCER" ? "Hoy y por vencer" : "Vencidos y por vencer";
+  const cashCards = cashOnly ? Object.entries(currentAccountCashDueTotals(rows)).map(([status, bucket]) => {
+    const label = status === "overdue" ? "Vencido" : "Hoy y por vencer";
+    return `<div><span>${label} a cobrar</span><strong class="receivable">${moneyValue(bucket.collect / 100)}</strong></div>
+      <div><span>${label} a pagar</span><strong class="payable">${moneyValue(bucket.pay / 100)}</strong></div>`;
+  }).join("") : "";
   const rowsByDate = new Map();
   dueRows.forEach((row) => {
     const key = row.vencimiento || "Sin fecha";
@@ -9267,7 +9313,8 @@ function printCurrentAccountDueReport(options = {}) {
           dateTotals.cobrar ? `A cobrar ${moneyValue(dateTotals.cobrar)}` : "",
           dateTotals.pagar ? `A pagar ${moneyValue(dateTotals.pagar)}` : ""
         ].filter(Boolean).join(" | ") || "Sin saldo";
-        return `<tr class="date-row"><td colspan="6">${escapeHtml(date)} - ${escapeHtml(dateSummary)}</td></tr>${dateRows.map((row) => {
+        const statusLabel = cashOnly ? (currentAccountDueIsOverdue(date) ? " | Vencido" : " | Hoy o por vencer") : "";
+        return `<tr class="date-row"><td colspan="${cashOnly ? 4 : 6}">${escapeHtml(date)}${statusLabel} - ${escapeHtml(dateSummary)}</td></tr>${dateRows.map((row) => {
           const rowClass = row.efectivo ? "cash-row" : "";
           const total = Number(row.factura || 0) + Number(row.efectivo || 0);
           const direction = row.buyerReceivable ? { label: "A recibir", className: "receivable" } : dueReportDirection(total);
@@ -9281,23 +9328,24 @@ function printCurrentAccountDueReport(options = {}) {
           return `<tr class="${rowClass}">
             <td class="client"><strong>${escapeHtml(row.cliente || "-")}</strong>${role ? `<span class="muted">${escapeHtml(role)}</span>` : ""}</td>
             <td class="business">${escapeHtml(business)}${row.operacion ? `<br><span class="small">Operacion ${currentAccountOperationCell(row, null, filters.viewMode)}</span>` : ""}</td>
-            <td class="amount">${row.factura ? dueReportAbsMoney(row.factura) : "-"}</td>
-            <td class="amount">${row.efectivo ? dueReportAbsMoney(row.efectivo) : "-"}</td>
+            ${cashOnly ? "" : `<td class="amount">${row.factura ? dueReportAbsMoney(row.factura) : "-"}</td>
+            <td class="amount">${row.efectivo ? dueReportAbsMoney(row.efectivo) : "-"}</td>`}
             <td class="amount ${direction.className}"><span class="direction">${escapeHtml(direction.label)}</span><br>${dueReportAbsMoney(total)}</td>
             <td>${escapeHtml(row.comprobante || "-")}</td>
           </tr>`;
         }).join("")}`;
       }).join("")
-    : `<tr><td colspan="6">Sin vencimientos para el periodo.</td></tr>`;
+    : `<tr><td colspan="${cashOnly ? 4 : 6}">Sin vencimientos para el periodo.</td></tr>`;
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(safePdfTitle("Vencimientos", finalPeriodLabel))}</title><style>${dueReportExecutiveStyles()}</style></head><body>
-  <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>Reporte de vencimientos</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div></header>
+  <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${cashOnly ? "Vencimientos de efectivo" : "Reporte de vencimientos"}</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div></header>
   <div class="summary"><div><span>Periodo</span><strong>${escapeHtml(finalPeriodLabel)}</strong></div><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div>
     ${filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION" ? `<div><span>A recibir de la consignataria</span><strong class="receivable">${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : ""}
-    ${buyerReceivablesOnly ? "" : `<div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div>`}<div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
+    ${cashOnly ? cashCards : buyerReceivablesOnly ? "" : `<div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div>`}<div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
+  ${options.fromDuePanel ? `<p>${escapeHtml(dueStatusLabel)}</p>` : ""}
   <h2>Agenda resumida</h2>
-  <table><thead><tr><th style="width:18%">Cliente</th><th style="width:35%">Negocio</th><th style="width:11%">Facturado</th><th style="width:11%">Efectivo</th><th style="width:12%">Total</th><th style="width:13%">Comprobante</th></tr></thead><tbody>${dueRowsHtml}</tbody></table>
+  <table><thead><tr><th style="width:18%">Cliente</th><th style="width:${cashOnly ? 57 : 35}%">Negocio</th>${cashOnly ? "" : '<th style="width:11%">Facturado</th><th style="width:11%">Efectivo</th>'}<th style="width:12%">${cashOnly ? "Efectivo pendiente" : "Total"}</th><th style="width:13%">Comprobante</th></tr></thead><tbody>${dueRowsHtml}</tbody></table>
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
   finishPrintPopup(popup);
 }
@@ -13291,6 +13339,11 @@ async function init() {
   $("#cc-origin-type-filter")?.addEventListener("input", renderCuentaCorriente);
   $("#cc-due-date-from").addEventListener("change", renderCuentaCorriente);
   $("#cc-due-date-to").addEventListener("change", renderCuentaCorriente);
+  $("#cc-due-period-status").addEventListener("change", renderCuentaCorriente);
+  $("#cc-due-cash-only").addEventListener("change", (event) => {
+    $("#cc-concept-filter").value = event.currentTarget.checked ? "EFECTIVO" : "TODOS";
+    renderCuentaCorriente();
+  });
   $("#cc-commission-invoice-save")?.addEventListener("click", generateClientCommissionInvoice);
   $("#cc-cheque-replacement-form").addEventListener("submit", saveCurrentAccountChequeReplacement);
   $("#cc-cheque-replacement-form").addEventListener("change", renderCurrentAccountChequeReplacementTotal);
@@ -13320,7 +13373,7 @@ async function init() {
     const payment = (state.cuenta?.pagos || []).find((item) => String(item.id) === button.dataset.ccPaymentReceipt);
     if (payment) printCurrentAccountReceipt(payment, false, button.hasAttribute("data-cc-receipt-original"));
   });
-  $("#cc-print-due-report").addEventListener("click", printCurrentAccountDueReport);
+  $("#cc-print-due-report").addEventListener("click", () => printCurrentAccountDueReport({ fromDuePanel: true }));
   $("#cc-export-calendar").addEventListener("click", exportCurrentAccountCalendar);
   $("#cc-export-calendar-csv").addEventListener("click", exportCurrentAccountCalendarCsv);
   $("#cc-calendar-range").addEventListener("change", () => {
