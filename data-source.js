@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { isDeepStrictEqual } = require("node:util");
 
 const DEFAULT_BACKUP_PATH = path.join(__dirname, "..", "database", "backup-gonzalo-espinosa-2026-05-29.json");
 const DEFAULT_APP_DATA_PATH = path.join(__dirname, "data", "local-db.json");
@@ -3865,6 +3866,11 @@ class BackupDataSource {
     const fail = (message) => { throw Object.assign(new Error(message), { statusCode: 409 }); };
     const clientPayment = payments.find((payment) => payment.id === paymentId);
     const client = normalizeKey(clientPayment?.cliente);
+    const activeCounterpart = payments.find((row) => !row.anulado && row.id === `${paymentId}-CP`);
+    const preserveId = normalizeText(input.preservarContrapartida);
+    if (preserveId && activeCounterpart?.id !== preserveId) {
+      fail("La contrapartida a conservar cambio. Actualice la cuenta corriente.");
+    }
     const checkPayment = (payment, requestedId) => {
       if (!payment) fail(`No se encontro el recibo ${requestedId}. Actualice la cuenta corriente.`);
       if (payment.anulado) fail(`El recibo ${payment.id} esta anulado.`);
@@ -3873,7 +3879,15 @@ class BackupDataSource {
       if (payment.rectificacion) fail(`El recibo ${payment.id} ya fue rectificado (${payment.rectificacion.id}). Consulte Ver rectificado.`);
       if (/-CP$/.test(payment.id)) fail(`El recibo ${payment.id} es una contrapartida y no puede rectificarse por separado.`);
       const counterpart = payments.find((row) => !row.anulado && row.id === `${payment.id}-CP`);
-      if (counterpart) fail(`El recibo ${payment.id} tiene la contrapartida activa ${counterpart.id}. No se rectifico ningun recibo.`);
+      if (counterpart) {
+        if (payment.id !== paymentId || preserveId !== counterpart.id) {
+          fail(`El recibo ${payment.id} tiene la contrapartida activa ${counterpart.id}. No se rectifico ningun recibo.`);
+        }
+        const counterpartClient = normalizeKey(counterpart.cliente);
+        if (counterpart.tipo !== "COBRO" || !counterpartClient || counterpartClient === client || counterpart.rectificacion) {
+          fail(`La contrapartida ${counterpart.id} no es un cobro independiente de otro cliente. No se hizo ningun cambio.`);
+        }
+      }
       const linked = payments.find((row) => !row.anulado && row.sourcePaymentId === payment.id);
       if (linked) fail(`El recibo ${payment.id} tiene el movimiento vinculado ${linked.id}. No se rectifico ningun recibo.`);
       const raw = asArray(payment.imputaciones);
@@ -3983,6 +3997,7 @@ class BackupDataSource {
     });
     if (cents(invoice.total) !== commissionTotal) fail("La factura no coincide con las comisiones liberadas.");
     record(clientPayment, { recibosOrigen: [...discountGroups.keys()], instrumentosDevueltos: returned,
+      ...(activeCounterpart ? { contrapartidaConservada: activeCounterpart.id } : {}),
       importeComisiones: commissionTotal / 100, importeDevuelto: refund / 100, saldoDevolucion: (commissionTotal - refund) / 100 });
     clientPayment.instrumentos = instruments.filter((_, i) => !chosen.has(i)).concat({
       id: `INST-${id}`, aplicacion: "CLIENTE", medio: medium, fecha: formatDateLocal(date),
@@ -3993,6 +4008,9 @@ class BackupDataSource {
     clientPayment.imputaciones = clientPayment.imputaciones.concat(moved, refunds);
 
     const after = buildAccountData(data);
+    if (activeCounterpart && !isDeepStrictEqual(after.pagos.find((row) => row.id === activeCounterpart.id), actuals.get(activeCounterpart.id))) {
+      fail(`La rectificacion cambiaria el cobro ${activeCounterpart.id}. No se hizo ningun cambio.`);
+    }
     const pendingById = new Map(after.movimientos.map((row) => [row.id, cents(row.importePendiente)]));
     if (after.commissionInvoices.find((row) => row.id === invoice.id)?.saldoPendiente !== 0
       || before.movimientos.some((row) => !row.paymentId && pendingById.get(row.id) !== cents(row.importePendiente) + (restoredBalances.get(row.id) || 0))) {
