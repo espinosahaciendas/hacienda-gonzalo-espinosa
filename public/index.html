@@ -2227,7 +2227,7 @@
           <div class="form-grid cc-filters">
             <label>Ver por<select id="cc-view-mode"><option value="CLIENTE">Cliente</option><option value="CONSIGNATARIA">Consignataria</option><option value="COMISIONISTA">Comisionista</option></select></label>
             <label>Buscar cliente / consignataria<input id="cc-client-search" list="cc-client-list" autocomplete="off" placeholder="Escribir razon social, CUIT o concepto"></label>
-            <label>Palabra clave dentro de la cuenta<input id="cc-keyword-filter" autocomplete="off" placeholder="Comprobante, consignataria, cliente, concepto"></label>
+            <label>Palabra clave dentro de la cuenta<input id="cc-keyword-filter" autocomplete="off" placeholder="Comprobante, concepto, 75 cabezas"></label>
             <label>Estado<select id="cc-status-filter"><option value="TODOS">Todos</option><option value="PENDIENTE">Pendientes</option><option value="PARCIAL">Parciales</option><option value="IMPUTADO">Imputados</option><option value="ANULADO">Anulados</option></select></label>
             <label>Concepto<select id="cc-concept-filter"><option value="TODOS">Todos</option><option value="COMISION">Comisiones pendientes</option></select></label>
             <label>Tipo de operacion<select id="cc-operation-type-filter"><option value="TODOS">Todas</option><option value="DIRECTA">Directas</option><option value="CONSIGNADA">Consignadas</option></select></label>
@@ -2500,7 +2500,7 @@
           </div>
           <div class="table-wrap compact-table" id="cc-movement-list">
             <table>
-              <thead><tr><th>Fecha</th><th>Vto.</th><th>Cliente</th><th>Concepto</th><th>Comprobante</th><th>Operacion</th><th>Importe</th><th>Estado</th><th>Acciones</th></tr></thead>
+              <thead><tr><th>Fecha</th><th>Vto.</th><th>Cliente</th><th>Concepto</th><th>Comprobante</th><th>Operación / animales</th><th>Importe</th><th>Estado</th><th>Acciones</th></tr></thead>
               <tbody id="cc-movements-body"></tbody>
             </table>
           </div>
@@ -2529,6 +2529,7 @@
                   <th>Cliente</th>
                   <th>Concepto</th>
                   <th>Comprobante</th>
+                  <th>Operación / animales</th>
                   <th>Importe</th>
                   <th>Acciones</th>
                 </tr>
@@ -3040,7 +3041,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=recibo-medio-y-saldo-pendiente"></script>
+  <script src="/app.js?v=cuenta-vencimientos-animales"></script>
   </body>
 </html>
 

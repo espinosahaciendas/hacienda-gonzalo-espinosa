@@ -6490,8 +6490,13 @@ function currentAccountKeywordText(movement) {
 
 function matchesCurrentAccountKeyword(movement, words) {
   if (!words?.length) return true;
+  const headsIndex = words.findIndex((word, index) => /^\d+$/.test(word) && /^(?:cabezas?|animales|animal|cab\.?)$/.test(words[index + 1] || ""));
+  if (headsIndex !== -1) {
+    const heads = currentAccountOperationHeads(movement);
+    if (!heads || heads !== Number(words[headsIndex])) return false;
+  }
   const haystack = currentAccountKeywordText(movement);
-  return words.every((word) => haystack.includes(word));
+  return words.every((word, index) => (headsIndex !== -1 && (index === headsIndex || index === headsIndex + 1)) || haystack.includes(word));
 }
 
 function currentAccountOperationType(movement) {
@@ -6843,7 +6848,6 @@ function renderCuentaCorriente() {
   if (operationsLayout) {
     renderCurrentAccountOperationList(movements, allMovements, words);
   }
-  const operationsWithHeads = new Set();
   $("#cc-movements-body").innerHTML = operationsLayout ? "" : movements.length
     ? movements.slice(0, 200).map((movement) => {
         const detail = commissionistDetailFromObservation(movement.observacion);
@@ -6865,7 +6869,7 @@ function renderCuentaCorriente() {
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(currentAccountMovementConceptForDisplay(movement, payment))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
-          <td>${currentAccountOperationCell(movement, operationsWithHeads, viewMode)}</td>
+          <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${escapeHtml(currentAccountMovementStatusForDisplay(movement, viewMode))}</td>
           <td>${quickAction}${quickAction && baseActions ? " " : ""}${baseActions}${documentActionButtons(movement)}</td>
@@ -6912,12 +6916,13 @@ function renderCuentaCorriente() {
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(currentAccountConceptText(movement, viewMode))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
+          <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${currentAccountQuickPaymentButton(movement)}${externalMovementActions(movement)}</td>
         </tr>
       `;
     }).join("")
-    : `<tr><td colspan="6">Sin vencimientos pendientes para esta busqueda.</td></tr>`;
+    : `<tr><td colspan="7">Sin vencimientos pendientes para esta busqueda.</td></tr>`;
 }
 
 function parseInputDate(value) {
@@ -8768,13 +8773,20 @@ function commissionistDetailReportRow(detail) {
   </tr>`;
 }
 
+function currentAccountOperationHeads(movement) {
+  const heads = Number(movement.cabezasOperacion || 0);
+  return movement.operacion && !movement.paymentId && Number.isSafeInteger(heads) && heads > 0 ? heads : 0;
+}
+
 function currentAccountOperationCell(movement, known, viewMode) {
   const operation = escapeHtml(movement.operacion || "-");
-  const heads = Number(movement.cabezasOperacion || 0);
-  if (viewMode !== "CLIENTE" || !movement.operacion || movement.paymentId || heads <= 0) return operation;
-  const key = JSON.stringify([movement.operacion, normalizeAccountName(movement.cliente), Math.sign(movement.importe)]);
-  if (known.has(key)) return operation;
-  known.add(key);
+  const heads = currentAccountOperationHeads(movement);
+  if (viewMode !== "CLIENTE" || !heads) return operation;
+  if (known) {
+    const key = JSON.stringify([movement.operacion, normalizeAccountName(movement.cliente), Math.sign(movement.importe)]);
+    if (known.has(key)) return operation;
+    known.add(key);
+  }
   return `${operation}<br><small>${plainNumberValue(heads)} ${heads === 1 ? "cabeza" : "cabezas"}</small>`;
 }
 
@@ -9120,11 +9132,13 @@ function printCurrentAccountDueReport(options = {}) {
         comprobantes: new Set(),
         comprobante: movement.comprobante || "",
         operacion: movement.operacion || "",
+        cabezasOperacion: 0,
         factura: 0,
         efectivo: 0
       });
     }
     const item = groups.get(key);
+    item.cabezasOperacion = Math.max(item.cabezasOperacion, currentAccountOperationHeads(movement));
     const commissionistSource = filters.viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
     const amount = commissionistSource ? Number(movement.importeComision || 0) : signedPendingAmount(movement);
     item.conceptos.add(commissionistSource ? currentAccountConceptText(movement, filters.viewMode) : dueReportBusinessLabel(movement));
@@ -9190,7 +9204,7 @@ function printCurrentAccountDueReport(options = {}) {
           ].filter(Boolean).join(" | ");
           return `<tr class="${rowClass}">
             <td class="client"><strong>${escapeHtml(row.cliente || "-")}</strong>${role ? `<span class="muted">${escapeHtml(role)}</span>` : ""}</td>
-            <td class="business">${escapeHtml(business)}${row.operacion ? `<br><span class="small">Operacion ${escapeHtml(row.operacion)}</span>` : ""}</td>
+            <td class="business">${escapeHtml(business)}${row.operacion ? `<br><span class="small">Operacion ${currentAccountOperationCell(row, null, filters.viewMode)}</span>` : ""}</td>
             <td class="amount">${row.factura ? dueReportAbsMoney(row.factura) : "-"}</td>
             <td class="amount">${row.efectivo ? dueReportAbsMoney(row.efectivo) : "-"}</td>
             <td class="amount ${direction.className}"><span class="direction">${escapeHtml(direction.label)}</span><br>${dueReportAbsMoney(total)}</td>
