@@ -5506,20 +5506,34 @@ function renderOperationSearchPage() {
   renderPagination("#operation-search-pagination", page, "operation-search");
 }
 
-function buyerSummaryMetrics(operation) {
+function buyerSummaryParty(operation, side, allowConsignataria = false) {
+  return operation[side] || operation.draftData?.[side]
+    || (allowConsignataria && side === "comprador" ? operation.consignataria || operation.draftData?.consignataria : "") || "";
+}
+
+function buyerSummaryMatches(operation, { side, client, from, to }) {
+  const status = operationSearchStatusInfo(operation);
+  if (status.annulled || status.derived || !normalizeSearch(buyerSummaryParty(operation, side)).includes(client)) return false;
+  const date = operationSearchDate(operation);
+  if (!date) return !from && !to;
+  return (!from || date >= from) && (!to || date <= to);
+}
+
+function buyerSummaryMetrics(operation, side = "comprador") {
+  const seller = side === "vendedor";
   const lines = operation.saleLines || operation.draftData?.saleLines || [];
   const lineTotals = lines.reduce((acc, line) => {
-    const calc = saleLineCalcValue(line, "comp");
-    const kilos = Number(calc.kgCalculo || line.kgComp || line.kgNetoVend || line.kgBruto || 0);
+    const calc = saleLineCalcValue(line, seller ? "vend" : "comp");
+    const enteredNetKilos = Number((seller ? line.kgNetoVend : line.kgComp || line.kgNetoVend) || 0);
+    const kilos = Number(calc.kgCalculo || enteredNetKilos || line.kgBruto || 0);
     const grossKilos = Number(line.kgBruto || kilos || 0);
-    const wastePercent = Number(line.desbasteComp || line.desbasteVend || 0);
-    const enteredNetKilos = Number(line.kgComp || line.kgNetoVend || 0);
+    const wastePercent = Number((seller ? line.desbasteVend : line.desbasteComp || line.desbasteVend) || 0);
     const netKilos = enteredNetKilos || (grossKilos ? grossKilos * (1 - wastePercent / 100) : kilos);
     acc.heads += Number(line.cabezas || 0);
     acc.kilos += kilos;
     acc.grossKilos += grossKilos;
     acc.netKilos += netKilos;
-    acc.gross += Number(line.importeComp || line.importeVend || 0);
+    acc.gross += Number((seller ? line.importeVend : line.importeComp || line.importeVend) || 0);
     return acc;
   }, { heads: 0, kilos: 0, grossKilos: 0, netKilos: 0, gross: 0 });
   const grossKilos = lineTotals.grossKilos || lineTotals.kilos;
@@ -5530,12 +5544,16 @@ function buyerSummaryMetrics(operation) {
   const liquidation = liquidationConfirmed
     ? operation.draftData?.liquidacion || operation.liquidacion || {}
     : {};
-  const gross = Number(liquidation.brutoComp || lineTotals.gross || operation.total || 0);
+  const gross = Number((seller ? liquidation.brutoVend : liquidation.brutoComp) || lineTotals.gross || operation.total || 0);
   const invoiced = liquidationConfirmed ? Number(liquidation.importeFacturado || 0) : gross;
-  const iva = liquidationConfirmed ? Number(liquidation.ivaComp || 0) : gross * BUYER_PROVISIONAL_IVA_RATE;
-  const cash = liquidationConfirmed ? Number(liquidation.efectivoComp || 0) : 0;
-  const settled = invoiced + cash;
-  const buyerTotal = settled + iva;
+  const provisionalIva = seller ? 0 : gross * BUYER_PROVISIONAL_IVA_RATE;
+  const iva = liquidationConfirmed ? Number((seller ? liquidation.ivaProd : liquidation.ivaComp) || 0) : provisionalIva;
+  const sellerAdjustment = (liquidation.efectivoProdTratamiento || operation.draftData?.efectivoProdTratamiento) === "AJUSTE_COMISION";
+  const cashAmount = seller ? liquidation.efectivoProd : liquidation.efectivoComp;
+  const cash = liquidationConfirmed && !(seller && sellerAdjustment) ? Number(cashAmount || 0) : 0;
+  const cashWithIva = seller && cash && liquidation.efectivoConIvaProd != null ? Number(liquidation.efectivoConIvaProd) : cash;
+  const settled = invoiced + cashWithIva;
+  const totalWithIva = settled + iva;
   return {
     ...lineTotals,
     grossKilos,
@@ -5545,18 +5563,18 @@ function buyerSummaryMetrics(operation) {
     gross,
     invoiced,
     iva,
-    cash,
+    cash: cashWithIva,
     settled,
-    buyerTotal,
-    difference: gross - settled,
+    totalWithIva,
+    difference: gross - invoiced - cash,
     price: lineTotals.kilos ? gross / lineTotals.kilos : 0,
     liquidationConfirmed
   };
 }
 
-function buyerSummaryTotals(rows = []) {
+function buyerSummaryTotals(rows) {
   return rows.reduce((acc, row) => {
-    const metrics = row.metrics || buyerSummaryMetrics(row.operation || {});
+    const { metrics } = row;
     acc.operations += 1;
     acc.heads += metrics.heads;
     acc.kilos += metrics.kilos;
@@ -5568,12 +5586,12 @@ function buyerSummaryTotals(rows = []) {
     acc.iva += metrics.iva;
     acc.cash += metrics.cash;
     acc.settled += metrics.settled;
-    acc.buyerTotal += metrics.buyerTotal;
+    acc.totalWithIva += metrics.totalWithIva;
     acc.difference += metrics.difference;
     acc.confirmedOperations += metrics.liquidationConfirmed ? 1 : 0;
     acc.provisionalOperations += metrics.liquidationConfirmed ? 0 : 1;
     return acc;
-  }, { operations: 0, heads: 0, kilos: 0, grossKilos: 0, netKilos: 0, wasteKilos: 0, gross: 0, invoiced: 0, iva: 0, cash: 0, settled: 0, buyerTotal: 0, difference: 0, confirmedOperations: 0, provisionalOperations: 0 });
+  }, { operations: 0, heads: 0, kilos: 0, grossKilos: 0, netKilos: 0, wasteKilos: 0, gross: 0, invoiced: 0, iva: 0, cash: 0, settled: 0, totalWithIva: 0, difference: 0, confirmedOperations: 0, provisionalOperations: 0 });
 }
 
 function buyerSummaryWasteLabel(metrics) {
@@ -5588,16 +5606,17 @@ function selectedBuyerSummaryRows() {
   return (state.buyerSummaryRows || []).filter((row) => row.selected);
 }
 
-function buyerSummaryGroups(rows = selectedBuyerSummaryRows()) {
+function buyerSummaryGroups(rows, mode) {
   const groups = new Map();
   rows.forEach((row) => {
-    const label = String(row.troop || "Sin identificar").trim() || "Sin identificar";
-    if (!groups.has(label)) groups.set(label, []);
-    groups.get(label).push(row);
+    const date = mode === "FECHAS" ? operationSearchDate(row.operation) : null;
+    const label = mode === "FECHAS" ? formatDisplayDate(date) || "Sin fecha" : String(row.troop || "").trim() || "Sin identificar";
+    if (!groups.has(label)) groups.set(label, { label, items: [], order: date?.getTime() ?? Infinity });
+    groups.get(label).items.push(row);
   });
-  return Array.from(groups.entries())
-    .map(([label, items]) => ({ label, items, totals: buyerSummaryTotals(items) }))
-    .sort((a, b) => a.label.localeCompare(b.label, "es", { numeric: true }));
+  return [...groups.values()]
+    .map((group) => ({ ...group, totals: buyerSummaryTotals(group.items) }))
+    .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label, "es", { numeric: true }));
 }
 
 function buyerSummaryDifferenceClass(value) {
@@ -5605,20 +5624,30 @@ function buyerSummaryDifferenceClass(value) {
 }
 
 function renderBuyerSummary() {
+  const side = $("#buyer-summary-side").value;
+  const mode = $("#buyer-summary-mode").value;
+  const counterpart = side === "vendedor" ? "comprador" : "vendedor";
+  const counterpartLabel = side === "vendedor" ? "Comprador / consignataria" : "Vendedor";
+  $("#buyer-summary-client").placeholder = `Buscar ${side}`;
+  $("#buyer-summary-kilos-label").textContent = `Kilos ${side}`;
+  $("#buyer-summary-counterpart-label").textContent = counterpartLabel;
+  $("#buyer-summary-gross-label").textContent = `Importe ${side}`;
+  $("#buyer-summary-total-label").textContent = `Total ${side} con IVA`;
+  $("#buyer-summary-group-total-label").textContent = `Total ${side}`;
+  $("#buyer-summary-print").textContent = `PDF ${side}`;
   const rows = state.buyerSummaryRows || [];
   const selected = selectedBuyerSummaryRows();
   const totals = buyerSummaryTotals(selected);
-  const groups = buyerSummaryGroups(selected);
   $("#buyer-summary-body").innerHTML = rows.length
     ? rows.map((row) => {
         const operation = row.operation;
         const metrics = row.metrics;
         return `<tr class="${buyerSummaryDifferenceClass(metrics.difference)}">
           <td><input type="checkbox" data-buyer-summary-select="${escapeHtml(operation.id)}" ${row.selected ? "checked" : ""}></td>
-          <td><input class="buyer-summary-troop-input" data-buyer-summary-troop="${escapeHtml(operation.id)}" value="${escapeHtml(row.troop)}" aria-label="Tropa de ${escapeHtml(operation.id)}"></td>
+          <td>${mode === "FECHAS" ? escapeHtml(row.troop) : `<input class="buyer-summary-troop-input" data-buyer-summary-troop="${escapeHtml(operation.id)}" value="${escapeHtml(row.troop)}" aria-label="Tropa de ${escapeHtml(operation.id)}">`}</td>
           <td>${escapeHtml(operation.id || "-")}</td>
           <td>${escapeHtml(operation.fecha || operation.draftData?.fecha || "-")}</td>
-          <td>${escapeHtml(operation.vendedor || operation.draftData?.vendedor || "-")}</td>
+          <td>${escapeHtml(buyerSummaryParty(operation, counterpart, true) || "-")}</td>
           <td>${plainNumberValue(metrics.heads)}</td>
           <td>${plainNumberValue(metrics.grossKilos)} kgs</td>
           <td>${buyerSummaryWasteLabel(metrics)}</td>
@@ -5628,11 +5657,26 @@ function renderBuyerSummary() {
           <td>${moneyValue(metrics.invoiced)}</td>
           <td>${moneyValue(metrics.iva)}</td>
           <td>${moneyValue(metrics.cash)}</td>
-          <td>${moneyValue(metrics.buyerTotal)}</td>
+          <td>${moneyValue(metrics.totalWithIva)}</td>
           <td class="${buyerSummaryDifferenceClass(metrics.difference)}">${moneyValue(metrics.difference)}</td>
         </tr>`;
       }).join("")
-    : `<tr><td colspan="16">Busque un comprador para seleccionar las operaciones.</td></tr>`;
+    : `<tr><td colspan="16">Busque un ${side} para seleccionar las operaciones.</td></tr>`;
+  renderBuyerSummaryGroups(selected, mode);
+  $("#buyer-summary-count").textContent = totals.operations;
+  $("#buyer-summary-heads").textContent = plainNumberValue(totals.heads);
+  $("#buyer-summary-kilos").textContent = `${plainNumberValue(totals.netKilos)} kgs`;
+  $("#buyer-summary-gross").textContent = moneyValue(totals.gross);
+  $("#buyer-summary-settled").textContent = moneyValue(totals.settled);
+  $("#buyer-summary-difference").textContent = moneyValue(totals.difference);
+  $("#buyer-summary-difference").className = buyerSummaryDifferenceClass(totals.difference);
+  $("#buyer-summary-print").disabled = !selected.length;
+}
+
+function renderBuyerSummaryGroups(rows = selectedBuyerSummaryRows(), mode = $("#buyer-summary-mode").value) {
+  const groups = buyerSummaryGroups(rows, mode);
+  $("#buyer-summary-group-title").textContent = mode === "FECHAS" ? "Control por fecha" : "Control por tropa";
+  $("#buyer-summary-group-label").textContent = mode === "FECHAS" ? "Fecha" : "Tropa";
   $("#buyer-summary-groups-body").innerHTML = groups.length
     ? groups.map((group) => `<tr class="${buyerSummaryDifferenceClass(group.totals.difference)}">
         <td>${escapeHtml(group.label)}</td>
@@ -5646,62 +5690,54 @@ function renderBuyerSummary() {
         <td>${moneyValue(group.totals.invoiced)}</td>
         <td>${moneyValue(group.totals.iva)}</td>
         <td>${moneyValue(group.totals.cash)}</td>
-        <td>${moneyValue(group.totals.buyerTotal)}</td>
+        <td>${moneyValue(group.totals.totalWithIva)}</td>
         <td class="${buyerSummaryDifferenceClass(group.totals.difference)}">${moneyValue(group.totals.difference)}</td>
       </tr>`).join("")
     : `<tr><td colspan="13">Sin operaciones seleccionadas.</td></tr>`;
-  $("#buyer-summary-count").textContent = totals.operations;
-  $("#buyer-summary-heads").textContent = plainNumberValue(totals.heads);
-  $("#buyer-summary-kilos").textContent = `${plainNumberValue(totals.netKilos)} kgs`;
-  $("#buyer-summary-gross").textContent = moneyValue(totals.gross);
-  $("#buyer-summary-settled").textContent = moneyValue(totals.settled);
-  $("#buyer-summary-difference").textContent = moneyValue(totals.difference);
-  $("#buyer-summary-difference").className = buyerSummaryDifferenceClass(totals.difference);
-  $("#buyer-summary-print").disabled = !selected.length;
 }
 
+const buyerSummaryFilterIds = ["side", "client", "from", "to"];
+
 async function loadBuyerSummaryOperations() {
-  const buyerText = $("#buyer-summary-client").value.trim();
-  const buyer = normalizeSearch(buyerText);
+  const readFilters = () => buyerSummaryFilterIds.map((id) => $(`#buyer-summary-${id}`).value);
+  const initial = readFilters();
+  const [side, clientText, fromText, toText] = initial;
+  const filtersChanged = () => readFilters().some((value, i) => value !== initial[i]);
+  const client = normalizeSearch(clientText);
   const message = $("#buyer-summary-message");
-  if (!buyer) {
-    message.textContent = "Ingrese el comprador para buscar sus operaciones.";
+  if (!client) {
+    message.textContent = `Ingrese el ${side} para buscar sus operaciones.`;
     message.className = "form-message error";
     return;
   }
-  const from = parseInputDate($("#buyer-summary-from").value);
-  const to = parseInputDate($("#buyer-summary-to").value);
+  const from = parseInputDate(fromText);
+  const to = parseInputDate(toText);
+  const filters = { side, client, from: from && dateOnly(from), to: to && dateOnly(to) };
   const button = $("#buyer-summary-load");
   button.disabled = true;
+  state.buyerSummaryRows = [];
+  renderBuyerSummary();
   button.textContent = "Buscando...";
   message.textContent = "Leyendo las planillas cargadas...";
   message.className = "form-message";
   try {
-    const candidates = state.operaciones.filter((operation) => {
-      const status = operationSearchStatusInfo(operation);
-      if (status.annulled || status.derived) return false;
-      const operationBuyer = normalizeSearch(operation.comprador || operation.draftData?.comprador || "");
-      if (!(operationBuyer === buyer || operationBuyer.includes(buyer))) return false;
-      const date = operationSearchDate(operation);
-      if (!date) return !from && !to;
-      if (from && date < dateOnly(from)) return false;
-      if (to && date > dateOnly(to)) return false;
-      return true;
-    });
+    const candidates = state.operaciones.filter((operation) => buyerSummaryMatches(operation, filters));
     const details = await Promise.all(candidates.map((operation) =>
       fetchJson(`/api/operaciones/${encodeURIComponent(operation.id)}`)
         .then((response) => ({ ...operation, ...(response.item || {}) }))
         .catch(() => operation)
     ));
-    state.buyerSummaryRows = details
-      .map((operation) => ({ operation, metrics: buyerSummaryMetrics(operation), selected: true, troop: "1" }))
+    if (filtersChanged()) return;
+    state.buyerSummaryRows = details.filter((operation) => buyerSummaryMatches(operation, filters))
+      .map((operation) => ({ operation, metrics: buyerSummaryMetrics(operation, side), selected: true, troop: "1" }))
       .sort((a, b) => (operationSearchDate(a.operation)?.getTime() || 0) - (operationSearchDate(b.operation)?.getTime() || 0));
     renderBuyerSummary();
     message.textContent = state.buyerSummaryRows.length
-      ? `${state.buyerSummaryRows.length} operacion/es encontradas. Asigne el numero de tropa y quite la seleccion de las que no correspondan.`
-      : "No se encontraron operaciones del comprador en ese periodo.";
+      ? `${state.buyerSummaryRows.length} operacion/es encontradas.`
+      : `No se encontraron operaciones del ${side} en ese periodo.`;
     message.className = `form-message ${state.buyerSummaryRows.length ? "ok" : ""}`.trim();
   } catch (error) {
+    if (filtersChanged()) return;
     message.textContent = error.message;
     message.className = "form-message error";
   } finally {
@@ -5710,10 +5746,10 @@ async function loadBuyerSummaryOperations() {
   }
 }
 
-function buyerSummarySellerGroups(rows = selectedBuyerSummaryRows()) {
+function buyerSummaryCounterpartGroups(rows, counterpart) {
   const groups = new Map();
   rows.forEach((row) => {
-    const name = row.operation.vendedor || row.operation.draftData?.vendedor || "Sin vendedor";
+    const name = buyerSummaryParty(row.operation, counterpart, true) || `Sin ${counterpart}`;
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(row);
   });
@@ -5725,18 +5761,27 @@ function buyerSummarySellerGroups(rows = selectedBuyerSummaryRows()) {
 function printBuyerSummary() {
   const rows = selectedBuyerSummaryRows();
   if (!rows.length) return;
-  const groups = buyerSummaryGroups(rows);
-  const sellers = buyerSummarySellerGroups(rows);
-  const totals = buyerSummaryTotals(rows);
   const mode = $("#buyer-summary-mode").value;
-  const buyer = $("#buyer-summary-client").value.trim() || rows[0].operation.comprador || "Comprador";
+  const side = $("#buyer-summary-side").value;
+  const seller = side === "vendedor";
+  const counterpart = seller ? "comprador" : "vendedor";
+  const counterpartLabel = seller ? "Comprador / consignataria" : "Vendedor";
+  const groupTitle = (group) => mode === "FECHAS" ? group.label : `Tropa ${group.label}`;
+  const groups = buyerSummaryGroups(rows, mode);
+  const counterpartGroups = buyerSummaryCounterpartGroups(rows, counterpart);
+  const totals = buyerSummaryTotals(rows);
+  const client = $("#buyer-summary-client").value.trim() || buyerSummaryParty(rows[0].operation, side) || (seller ? "Vendedor" : "Comprador");
+  const sellerNote = seller
+    ? "Importes comerciales antes de descuentos, no equivalen al saldo pendiente. " + (totals.provisionalOperations
+        ? "Para las operaciones sin liquidacion, el importe se presenta como facturado provisorio, sin estimar IVA ni efectivo." : "")
+    : "";
   const period = [$("#buyer-summary-from").value, $("#buyer-summary-to").value].filter(Boolean).join(" a ") || "Periodo seleccionado";
   const operationRows = (items) => items.map((row) => {
     const operation = row.operation;
     const metrics = row.metrics;
-    return `<tr><td>${escapeHtml(operation.id || "-")}</td><td>${escapeHtml(operation.fecha || operation.draftData?.fecha || "-")}</td><td>${escapeHtml(operation.vendedor || operation.draftData?.vendedor || "-")}</td><td class="amount">${plainNumberValue(metrics.heads)}</td><td class="amount">${plainNumberValue(metrics.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(metrics)}</td><td class="amount">${plainNumberValue(metrics.netKilos)}</td><td class="amount">${moneyValue(metrics.price)}</td><td class="amount">${moneyValue(metrics.gross)}</td><td class="amount">${moneyValue(metrics.invoiced)}</td><td class="amount">${moneyValue(metrics.iva)}</td><td class="amount">${moneyValue(metrics.cash)}</td><td class="amount">${moneyValue(metrics.buyerTotal)}</td></tr>`;
+    return `<tr><td>${escapeHtml(operation.id || "-")}${seller && !metrics.liquidationConfirmed ? " (provisoria)" : ""}</td><td>${escapeHtml(operation.fecha || operation.draftData?.fecha || "-")}</td><td>${escapeHtml(buyerSummaryParty(operation, counterpart, true) || "-")}</td><td class="amount">${plainNumberValue(metrics.heads)}</td><td class="amount">${plainNumberValue(metrics.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(metrics)}</td><td class="amount">${plainNumberValue(metrics.netKilos)}</td><td class="amount">${moneyValue(metrics.price)}</td><td class="amount">${moneyValue(metrics.gross)}</td><td class="amount">${moneyValue(metrics.invoiced)}</td><td class="amount">${moneyValue(metrics.iva)}</td><td class="amount">${moneyValue(metrics.cash)}</td><td class="amount">${moneyValue(metrics.totalWithIva)}</td></tr>`;
   }).join("");
-  const groupSections = groups.map((group) => `<section><h2>Tropa ${escapeHtml(group.label)}</h2><table><thead><tr><th>Operacion</th><th>Fecha</th><th>Vendedor</th><th>Cabezas</th><th>Kg brutos</th><th>Desbaste</th><th>Kg netos</th><th>Precio prom.</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total comprador</th></tr></thead><tbody>${operationRows(group.items)}<tr class="total"><td colspan="3">Total tropa ${escapeHtml(group.label)}</td><td class="amount">${plainNumberValue(group.totals.heads)}</td><td class="amount">${plainNumberValue(group.totals.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(group.totals)}</td><td class="amount">${plainNumberValue(group.totals.netKilos)}</td><td class="amount">${moneyValue(group.totals.kilos ? group.totals.gross / group.totals.kilos : 0)}</td><td class="amount">${moneyValue(group.totals.gross)}</td><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount">${moneyValue(group.totals.buyerTotal)}</td></tr></tbody></table></section>`).join("");
+  const groupSections = groups.map((group) => `<section><h2>${escapeHtml(groupTitle(group))}</h2><table><thead><tr><th>Operacion</th><th>Fecha</th><th>${counterpartLabel}</th><th>Cabezas</th><th>Kg brutos</th><th>Desbaste</th><th>Kg netos</th><th>Precio prom.</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total ${side}</th></tr></thead><tbody>${operationRows(group.items)}<tr class="total"><td colspan="3">Total ${escapeHtml(groupTitle(group))}</td><td class="amount">${plainNumberValue(group.totals.heads)}</td><td class="amount">${plainNumberValue(group.totals.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(group.totals)}</td><td class="amount">${plainNumberValue(group.totals.netKilos)}</td><td class="amount">${moneyValue(group.totals.kilos ? group.totals.gross / group.totals.kilos : 0)}</td><td class="amount">${moneyValue(group.totals.gross)}</td><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount">${moneyValue(group.totals.totalWithIva)}</td></tr></tbody></table></section>`).join("");
   const provisionalSections = groups.map((group) => {
     const groupAverage = group.totals.heads ? group.totals.netKilos / group.totals.heads : 0;
     const groupPrice = group.totals.kilos ? group.totals.gross / group.totals.kilos : 0;
@@ -5747,19 +5792,19 @@ function printBuyerSummary() {
         : "Composicion provisoria - 100% facturado"
       : "Composicion segun liquidaciones confirmadas";
     const settlementNote = group.totals.provisionalOperations
-      ? `<p class="muted">En las operaciones sin liquidacion confirmada se calcula provisoriamente todo facturado, IVA ${plainNumberValue(BUYER_PROVISIONAL_IVA_RATE * 100)}% y efectivo $ 0,00. Al confirmar cada liquidacion, esta composicion se actualiza automaticamente.</p>`
+      ? seller ? `<p class="muted">En las operaciones sin liquidacion, el importe es provisorio y no incluye una estimacion de IVA ni de efectivo.</p>` : `<p class="muted">En las operaciones sin liquidacion confirmada se calcula provisoriamente todo facturado, IVA ${plainNumberValue(BUYER_PROVISIONAL_IVA_RATE * 100)}% y efectivo $ 0,00. Al confirmar cada liquidacion, esta composicion se actualiza automaticamente.</p>`
       : "";
-    const settlement = `<h3>${settlementTitle}</h3><table class="compact"><thead><tr><th>Facturado neto</th><th>IVA</th><th>Efectivo</th><th>Total a abonar</th></tr></thead><tbody><tr><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount total">${moneyValue(group.totals.buyerTotal)}</td></tr></tbody></table>${settlementNote}`;
-    return `<section class="provisional-sheet"><h2>Tropa ${escapeHtml(group.label)}</h2><p class="muted">Operaciones incluidas: ${escapeHtml(operationIds || plainNumberValue(group.totals.operations))}</p><div class="provisional-total"><div><span>Animales</span><strong>${plainNumberValue(group.totals.heads)}</strong></div><div><span>Kilos brutos totales</span><strong>${plainNumberValue(group.totals.grossKilos)} kg</strong></div><div><span>Desbaste</span><strong>${buyerSummaryWasteLabel(group.totals)}</strong></div><div><span>Kilos netos</span><strong>${plainNumberValue(group.totals.netKilos)} kg</strong></div><div><span>Promedio neto</span><strong>${plainNumberValue(groupAverage)} kg/cab</strong></div><div><span>Precio comprador</span><strong>${moneyValue(groupPrice)} / kg</strong></div><div class="main"><span>Importe total de la hacienda</span><strong>${moneyValue(group.totals.gross)}</strong></div></div>${settlement}</section>`;
+    const settlement = `<h3>${settlementTitle}</h3><table class="compact"><thead><tr><th>Facturado neto</th><th>IVA</th><th>Efectivo</th><th>${seller ? "Total antes de descuentos" : "Total a abonar"}</th></tr></thead><tbody><tr><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount total">${moneyValue(group.totals.totalWithIva)}</td></tr></tbody></table>${settlementNote}`;
+    return `<section class="provisional-sheet"><h2>Tropa ${escapeHtml(group.label)}</h2><p class="muted">Operaciones incluidas: ${escapeHtml(operationIds || plainNumberValue(group.totals.operations))}</p><div class="provisional-total"><div><span>Animales</span><strong>${plainNumberValue(group.totals.heads)}</strong></div><div><span>Kilos brutos totales</span><strong>${plainNumberValue(group.totals.grossKilos)} kg</strong></div><div><span>Desbaste</span><strong>${buyerSummaryWasteLabel(group.totals)}</strong></div><div><span>Kilos netos</span><strong>${plainNumberValue(group.totals.netKilos)} kg</strong></div><div><span>Promedio neto</span><strong>${plainNumberValue(groupAverage)} kg/cab</strong></div><div><span>Precio ${side}</span><strong>${moneyValue(groupPrice)} / kg</strong></div><div class="main"><span>Importe total de la hacienda</span><strong>${moneyValue(group.totals.gross)}</strong></div></div>${settlement}</section>`;
   }).join("");
-  const sellerRows = sellers.map((seller) => `<tr><td>${escapeHtml(seller.name)}</td><td class="amount">${plainNumberValue(seller.totals.heads)}</td><td class="amount">${plainNumberValue(seller.totals.kilos)}</td><td class="amount">${moneyValue(seller.totals.gross)}</td><td class="amount">${moneyValue(seller.totals.invoiced)}</td><td class="amount">${moneyValue(seller.totals.iva)}</td><td class="amount">${moneyValue(seller.totals.cash)}</td><td class="amount">${moneyValue(seller.totals.buyerTotal)}</td></tr>`).join("");
-  const consolidated = `<section><h2>Composicion consolidada</h2><table><thead><tr><th>Vendedor / beneficiario</th><th>Cabezas</th><th>Kilos</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total comprador</th></tr></thead><tbody>${sellerRows}<tr class="total"><td>Total general</td><td class="amount">${plainNumberValue(totals.heads)}</td><td class="amount">${plainNumberValue(totals.kilos)}</td><td class="amount">${moneyValue(totals.gross)}</td><td class="amount">${moneyValue(totals.invoiced)}</td><td class="amount">${moneyValue(totals.iva)}</td><td class="amount">${moneyValue(totals.cash)}</td><td class="amount">${moneyValue(totals.buyerTotal)}</td></tr></tbody></table></section>`;
+  const counterpartRows = counterpartGroups.map((party) => `<tr><td>${escapeHtml(party.name)}</td><td class="amount">${plainNumberValue(party.totals.heads)}</td><td class="amount">${plainNumberValue(party.totals.kilos)}</td><td class="amount">${moneyValue(party.totals.gross)}</td><td class="amount">${moneyValue(party.totals.invoiced)}</td><td class="amount">${moneyValue(party.totals.iva)}</td><td class="amount">${moneyValue(party.totals.cash)}</td><td class="amount">${moneyValue(party.totals.totalWithIva)}</td></tr>`).join("");
+  const consolidated = `<section><h2>Composicion consolidada</h2><table><thead><tr><th>${seller ? counterpartLabel : "Vendedor / beneficiario"}</th><th>Cabezas</th><th>Kilos</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total ${side}</th></tr></thead><tbody>${counterpartRows}<tr class="total"><td>Total general</td><td class="amount">${plainNumberValue(totals.heads)}</td><td class="amount">${plainNumberValue(totals.kilos)}</td><td class="amount">${moneyValue(totals.gross)}</td><td class="amount">${moneyValue(totals.invoiced)}</td><td class="amount">${moneyValue(totals.iva)}</td><td class="amount">${moneyValue(totals.cash)}</td><td class="amount">${moneyValue(totals.totalWithIva)}</td></tr></tbody></table></section>`;
   const popup = window.open("", "_blank", "width=1250,height=850");
   if (!popup) return;
-  const filename = safePdfTitle("Resumen_comprador", buyer, new Date().toISOString().slice(0, 10));
+  const filename = safePdfTitle(`Resumen_${side}`, client, new Date().toISOString().slice(0, 10));
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(filename)}</title><style>
     body{font-family:Arial,sans-serif;margin:9mm;color:#173632;font-size:9px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #173632;padding-bottom:7px}header img{width:68px;height:68px;object-fit:contain;background:#173632;border-radius:5px;padding:4px}h1{font-size:18px;margin:0 0 4px}h2{font-size:11px;margin:12px 0 4px;text-transform:uppercase}h3{font-size:10px;margin:10px 0 4px}.muted{color:#52706b;margin:2px 0}.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:9px 0}.box{border:1px solid #cbd7d4;background:#edf3f1;padding:6px}.box span,.provisional-total span{display:block;color:#52706b;font-size:8px;text-transform:uppercase}.box strong,.provisional-total strong{display:block;font-size:14px;margin-top:3px}.provisional-sheet{border-top:2px solid #173632;margin-top:12px;padding-top:4px}.provisional-total{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:7px 0 9px}.provisional-total>div{border:1px solid #cbd7d4;background:#edf3f1;padding:8px}.provisional-total .main{background:#e8f2ee;border-color:#52706b;grid-column:span 2}.provisional-total .main strong{font-size:16px}table{width:100%;border-collapse:collapse;margin-top:4px;font-size:8px}table.compact{max-width:760px}th,td{border:1px solid #cbd7d4;padding:3px;text-align:left;vertical-align:top}th{background:#edf3f1}.amount{text-align:right;white-space:nowrap}.total{font-weight:700;background:#edf3f1}.buyer-summary-ok{color:#087a55;font-weight:700}.buyer-summary-warning{color:#a1261c;font-weight:700}.control{border:2px solid #173632;padding:8px;margin-top:12px;display:flex;justify-content:space-between;align-items:center}.control strong{font-size:17px}.note{margin-top:10px;color:#52706b;font-size:8px}.actions{margin-top:14px}@media print{@page{size:A4 landscape;margin:7mm}body{margin:0}.actions{display:none}section{break-inside:avoid}tr{break-inside:avoid}}
-  </style></head><body><header><div><h1>${mode === "PROVISORIA" ? "Planilla provisoria para comprador" : "Resumen de operaciones para comprador"}</h1><p><strong>${escapeHtml(buyer)}</strong></p><p class="muted">${escapeHtml(period)} | Emitido ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div><img src="${window.location.origin}/logo-espinosa-blanco.png"></header><div class="summary"><div class="box"><span>Operaciones</span><strong>${totals.operations}</strong></div><div class="box"><span>Cabezas</span><strong>${plainNumberValue(totals.heads)}</strong></div><div class="box"><span>Kilos</span><strong>${plainNumberValue(totals.kilos)}</strong></div><div class="box"><span>Importe base</span><strong>${moneyValue(totals.gross)}</strong></div></div>${mode === "PROVISORIA" ? provisionalSections : mode !== "TOTAL" ? groupSections : ""}${mode === "PROVISORIA" || mode === "TROPAS" ? "" : consolidated}<p class="note">${mode === "PROVISORIA" ? "Planilla provisoria sujeta a las liquidaciones y comprobantes definitivos. Los importes se presentan consolidados por tropa y no exponen controles internos." : "El IVA se informa por separado y se suma al total financiero del comprador. El documento no incluye controles ni diferencias de uso interno."}</p><div class="actions"><button type="button" data-print-popup>Imprimir / guardar PDF</button></div></body></html>`);
+  </style></head><body><header><div><h1>${mode === "PROVISORIA" ? `Planilla provisoria para ${side}` : `Resumen de operaciones para ${side}`}</h1><p><strong>${escapeHtml(client)}</strong></p><p class="muted">${escapeHtml(period)} | Emitido ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div><img src="${window.location.origin}/logo-espinosa-blanco.png"></header><div class="summary"><div class="box"><span>Operaciones</span><strong>${totals.operations}</strong></div><div class="box"><span>Cabezas</span><strong>${plainNumberValue(totals.heads)}</strong></div><div class="box"><span>Kilos</span><strong>${plainNumberValue(totals.kilos)}</strong></div><div class="box"><span>Importe base</span><strong>${moneyValue(totals.gross)}</strong></div></div>${mode === "PROVISORIA" ? provisionalSections : mode !== "TOTAL" ? groupSections : ""}${["PROVISORIA", "TROPAS", "FECHAS"].includes(mode) ? "" : consolidated}<p class="note">${seller ? sellerNote : mode === "PROVISORIA" ? "Planilla provisoria sujeta a las liquidaciones y comprobantes definitivos. Los importes se presentan consolidados por tropa y no exponen controles internos." : "El IVA se informa por separado y se suma al total financiero del comprador. El documento no incluye controles ni diferencias de uso interno."}</p><div class="actions"><button type="button" data-print-popup>Imprimir / guardar PDF</button></div></body></html>`);
   finishPrintPopup(popup);
   popup.focus();
 }
@@ -12814,6 +12859,13 @@ async function init() {
   $("#buyer-summary-load").addEventListener("click", loadBuyerSummaryOperations);
   $("#buyer-summary-print").addEventListener("click", printBuyerSummary);
   $("#buyer-summary-mode").addEventListener("change", renderBuyerSummary);
+  buyerSummaryFilterIds.forEach((id) => {
+    $(`#buyer-summary-${id}`).addEventListener(id === "side" ? "change" : "input", () => {
+      state.buyerSummaryRows = [];
+      $("#buyer-summary-message").textContent = "";
+      renderBuyerSummary();
+    });
+  });
   $("#buyer-summary-body").addEventListener("change", (event) => {
     const select = event.target.closest("[data-buyer-summary-select]");
     if (select) {
@@ -12834,13 +12886,7 @@ async function init() {
     if (!troop) return;
     const row = state.buyerSummaryRows.find((item) => String(item.operation.id) === String(troop.dataset.buyerSummaryTroop));
     if (row) row.troop = troop.value.trim() || "Sin identificar";
-    const groupsBody = $("#buyer-summary-groups-body");
-    if (groupsBody) {
-      const groups = buyerSummaryGroups();
-      groupsBody.innerHTML = groups.length
-        ? groups.map((group) => `<tr class="${buyerSummaryDifferenceClass(group.totals.difference)}"><td>${escapeHtml(group.label)}</td><td>${group.totals.operations}</td><td>${plainNumberValue(group.totals.heads)}</td><td>${plainNumberValue(group.totals.kilos)} kgs</td><td>${moneyValue(group.totals.kilos ? group.totals.gross / group.totals.kilos : 0)}</td><td>${moneyValue(group.totals.gross)}</td><td>${moneyValue(group.totals.invoiced)}</td><td>${moneyValue(group.totals.iva)}</td><td>${moneyValue(group.totals.cash)}</td><td>${moneyValue(group.totals.buyerTotal)}</td><td class="${buyerSummaryDifferenceClass(group.totals.difference)}">${moneyValue(group.totals.difference)}</td></tr>`).join("")
-        : `<tr><td colspan="11">Sin operaciones seleccionadas.</td></tr>`;
-    }
+    renderBuyerSummaryGroups();
   });
   $("#real-commission-run").addEventListener("click", renderRealCommissionSummary);
   ["#real-commission-from", "#real-commission-to", "#real-commission-client", "#real-commission-status", "#real-commission-kind"].forEach((selector) => {
