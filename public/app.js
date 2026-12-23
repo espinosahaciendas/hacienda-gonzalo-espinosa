@@ -5162,8 +5162,6 @@ function renderMetrics() {
   $("#metric-operaciones").textContent = state.operaciones.length;
   $("#metric-movimientos").textContent = state.cuenta ? state.cuenta.movimientosExternos : "-";
   $("#metric-pagos").textContent = state.cuenta ? state.cuenta.pagosCobros : "-";
-  $("#cc-total-movimientos").textContent = state.cuenta ? currency.format(state.cuenta.totalMovimientos) : "-";
-  $("#cc-total-pagos").textContent = state.cuenta ? currency.format(state.cuenta.totalPagos) : "-";
   renderDashboardDueLists();
 }
 
@@ -6959,8 +6957,10 @@ function renderCuentaCorriente() {
     if (originTypeFilter && !normalizeSearch(movement.tipoOrigen || "").includes(originTypeFilter)) return false;
     return matchesCurrentAccountDuePeriod(movement, duePanelRange, dueStatus);
   });
-  $("#cc-due-body").innerHTML = due.length
-    ? due.slice(0, 80).map((movement) => {
+  const shownDue = due.slice(0, 80);
+  renderCurrentAccountDueSummary(due, shownDue.length, selectedClient, duePanelRange);
+  $("#cc-due-body").innerHTML = shownDue.length
+    ? shownDue.map((movement) => {
       const amountDisplay = currentAccountMovementAmountForDisplay(movement, null);
       return `
         <tr class="${isCashMovement(movement) ? "movement-cash" : ""} ${isPriceDifferenceCommissionAdjustment(movement) ? "movement-adjustment" : ""}">
@@ -9086,15 +9086,30 @@ function matchesCurrentAccountDuePeriod(movement, range, status, today) {
   return status === "VENCIDOS" ? overdue : status === "A_VENCER" ? !overdue : true;
 }
 
-function currentAccountCashDueTotals(rows, today) {
+function currentAccountDueTotals(rows, today = dateOnly(new Date()), amountForRow = signedPendingAmount) {
   const totals = { overdue: { collect: 0, pay: 0 }, upcoming: { collect: 0, pay: 0 } };
   for (const row of rows) {
-    const amount = Math.round(signedPendingAmount(row) * 100);
+    const amount = Math.round(amountForRow(row) * 100);
     const bucket = currentAccountDueIsOverdue(row.vencimiento, today) ? totals.overdue : totals.upcoming;
     if (amount > 0) bucket.collect += amount;
     else bucket.pay -= amount;
   }
   return totals;
+}
+
+function renderCurrentAccountDueSummary(rows, shownCount, client, range) {
+  const { overdue, upcoming } = currentAccountDueTotals(rows, undefined, (row) => currentAccountMovementAmountForDisplay(row, null).value);
+  const format = (cents) => moneyValue(cents / 100);
+  $("#cc-due-summary-client").textContent = client;
+  $("#cc-due-summary-period").textContent = currentAccountDuePanelRangeLabel(range) || "Todos los vencimientos";
+  $("#cc-due-summary-count").textContent = shownCount < rows.length
+    ? `${shownCount} de ${rows.length} vencimientos en pantalla. Totales de todo el filtro.`
+    : `${rows.length} vencimiento${rows.length === 1 ? "" : "s"}`;
+  $("#cc-due-summary-total").textContent = `A cobrar ${format(overdue.collect + upcoming.collect)} | A pagar ${format(overdue.pay + upcoming.pay)}`;
+  $("#cc-due-summary-overdue-collect").textContent = `A cobrar ${format(overdue.collect)}`;
+  $("#cc-due-summary-overdue-pay").textContent = `A pagar ${format(overdue.pay)}`;
+  $("#cc-due-summary-upcoming-collect").textContent = `A cobrar ${format(upcoming.collect)}`;
+  $("#cc-due-summary-upcoming-pay").textContent = `A pagar ${format(upcoming.pay)}`;
 }
 
 function getCurrentAccountDuePanelRange() {
@@ -9287,7 +9302,7 @@ function printCurrentAccountDueReport(options = {}) {
     : options.fromDuePanel ? "Todos los vencimientos" : effectiveFilters.dueFilter === "7" ? "Proximos 7 dias" : $("#cc-due-filter option:checked").textContent;
   const finalPeriodLabel = quickRange.label || customPeriodLabel || panelPeriodLabel || periodLabel;
   const dueStatusLabel = panelStatus === "VENCIDOS" ? "Vencidos" : panelStatus === "A_VENCER" ? "Hoy y por vencer" : "Vencidos y por vencer";
-  const cashCards = cashOnly ? Object.entries(currentAccountCashDueTotals(rows)).map(([status, bucket]) => {
+  const cashCards = cashOnly ? Object.entries(currentAccountDueTotals(rows)).map(([status, bucket]) => {
     const label = status === "overdue" ? "Vencido" : "Hoy y por vencer";
     return `<div><span>${label} a cobrar</span><strong class="receivable">${moneyValue(bucket.collect / 100)}</strong></div>
       <div><span>${label} a pagar</span><strong class="payable">${moneyValue(bucket.pay / 100)}</strong></div>`;

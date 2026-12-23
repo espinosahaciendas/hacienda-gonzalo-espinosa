@@ -2179,20 +2179,6 @@
       </section>
 
       <section id="cuenta" class="view">
-        <div class="panel">
-          <h2>Resumen de cuenta corriente</h2>
-          <div class="cc-grid">
-            <div>
-              <span>Total movimientos externos</span>
-              <strong id="cc-total-movimientos">-</strong>
-            </div>
-            <div>
-              <span>Total pagos / cobros</span>
-              <strong id="cc-total-pagos">-</strong>
-            </div>
-          </div>
-        </div>
-
         <div class="operation-screen-toolbar">
           <div class="segmented">
             <button type="button" class="active" data-cc-tab="estado">Estado por cliente</button>
@@ -2527,6 +2513,24 @@
             <label>Vencimientos hasta<input id="cc-due-date-to" type="date"></label>
             <label>Estado del vencimiento<select id="cc-due-period-status"><option value="TODOS">Vencidos y por vencer</option><option value="VENCIDOS">Solo vencidos</option><option value="A_VENCER">Hoy y por vencer</option></select></label>
             <label class="check-field"><input type="checkbox" id="cc-due-cash-only"> Solo efectivo</label>
+          </div>
+          <div class="cc-summary-strip" style="margin:10px 0">
+            <div>
+              <strong id="cc-due-summary-client">Todos</strong>
+              <span id="cc-due-summary-period">Todos los vencimientos</span>
+              <span id="cc-due-summary-count"></span>
+              <strong id="cc-due-summary-total"></strong>
+            </div>
+            <div>
+              <strong>Vencidos</strong>
+              <span id="cc-due-summary-overdue-collect"></span>
+              <span id="cc-due-summary-overdue-pay"></span>
+            </div>
+            <div>
+              <strong>Hoy y por vencer</strong>
+              <span id="cc-due-summary-upcoming-collect"></span>
+              <span id="cc-due-summary-upcoming-pay"></span>
+            </div>
           </div>
           <div class="table-wrap compact-table">
             <table>
@@ -3048,7 +3052,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=vencimientos-rango-efectivo"></script>
+  <script src="/app.js?v=totales-vencimientos-filtrados"></script>
   </body>
 </html>
 
