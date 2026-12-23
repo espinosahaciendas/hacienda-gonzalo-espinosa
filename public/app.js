@@ -8204,6 +8204,35 @@ function currentAccountPaymentCorrectionHtml(payment) {
   </p>`;
 }
 
+function currentAccountReceiptDelivery(payment, imputation) {
+  const correction = payment.rectificacion;
+  const instruments = (payment.instrumentos || []).filter((item) => item.aplicacion !== "GASTO");
+  const refundInstrument = correction?.importeDevuelto > 0
+    && Number(imputation.importeOriginalFirmado) < 0
+    && !(correction.original?.imputaciones || []).some((item) => String(item.movementId || item.rowId) === String(imputation.movementId))
+    ? instruments.find((item) => item.id === `INST-${correction.id}`)
+    : null;
+  if (refundInstrument) {
+    return { fecha: refundInstrument.fecha || correction.fecha || payment.fecha, medio: refundInstrument.medio,
+      referencia: "Devolucion de comisiones" };
+  }
+  if (payment.tipo === "PAGO" && instruments.length === 1) {
+    return { fecha: payment.fecha, medio: instruments[0].medio || payment.medio,
+      referencia: instruments[0].referencia || payment.referencia };
+  }
+  if (payment.tipo === "PAGO" && instruments.length > 1) {
+    return { fecha: payment.fecha, medio: "Varios instrumentos", referencia: payment.referencia };
+  }
+  return { fecha: payment.fecha, medio: payment.medio, referencia: payment.referencia };
+}
+
+function currentAccountReceiptInstrumentApplication(payment, item) {
+  if (item.aplicacion === "GASTO") return "Pago de gasto / tercero";
+  const reference = normalizeSearch(item.referencia || payment.referencia);
+  return payment.tipo === "PAGO" && /^(pago|entrega) por (orden|cuenta) de\b/.test(reference)
+    ? "Entrega por cuenta del cliente" : "Entrega al cliente";
+}
+
 function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = false) {
   if (showOriginal) {
     payment = originalCurrentAccountReceipt(payment, state.cuenta?.movimientos || []);
@@ -8229,6 +8258,9 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
     .reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const instrumentClientTotal = instrumentTotal - instrumentExpenseTotal;
   const controlNet = paidTotal - discountTotal;
+  const pendingByMovement = new Map(paidImputations.map((item, i) => [item.movementId || i, Number(item.saldoPendiente || 0)]));
+  const pendingOnReceipt = [...pendingByMovement.values()].reduce((sum, amount) => sum + amount, 0);
+  const receiptReference = payment.referencia || (instruments.length === 1 ? instruments[0].referencia : "") || "-";
   const balanceCredit = Math.abs(Number(payment.saldoFavor || 0));
   const compensation = compensationSummary(payment);
   const receiptKind = isFund ? "Fondos disponibles" : payment.tipo === "COMPENSACION" ? "Compensacion" : payment.tipo === "PAGO" ? "Pago" : "Cobro";
@@ -8253,15 +8285,14 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
       .flatMap((row) => (row.imputaciones || [])
         .filter((imputation) => String(imputation.movementId || "") === movementId)
         .map((imputation) => ({
-          fecha: row.fecha || "",
+          ...currentAccountReceiptDelivery(row, imputation),
           recibo: row.id || "-",
-          medio: row.medio || "",
-          referencia: row.referencia || "",
           importe: Number(imputation.importe || 0),
           actual: String(row.id || "") === String(payment.id || "")
         })))
       .filter((row) => row.importe)
-      .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || String(a.recibo).localeCompare(String(b.recibo)));
+      .sort((a, b) => (parseAnyLocalDate(a.fecha)?.getTime() || 0) - (parseAnyLocalDate(b.fecha)?.getTime() || 0)
+        || a.recibo.localeCompare(b.recibo));
   };
   const deliveryHistoryRows = (rows) => rows
     .map((item) => {
@@ -8290,15 +8321,15 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
     ? `<tr><th>Medio</th><th>Aplicacion</th><th>Fecha</th><th>Referencia</th><th>Dolares</th><th>Cotizacion</th><th>Importe</th></tr>`
     : `<tr><th>Medio</th><th>Aplicacion</th><th>Fecha</th><th>Referencia</th><th>Importe</th></tr>`;
   const instrumentRows = instruments.map((item) => hasDollarInstrument
-    ? `<tr><td>${escapeHtml(item.medio)}</td><td>${item.aplicacion === "GASTO" ? "Pago de gasto / tercero" : "Entrega al cliente"}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td>${item.dolarCantidad ? `USD ${plainNumberValue(item.dolarCantidad)}` : "-"}</td><td>${item.dolarCotizacion ? moneyValue(item.dolarCotizacion) : "-"}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`
-    : `<tr><td>${escapeHtml(item.medio)}</td><td>${item.aplicacion === "GASTO" ? "Pago de gasto / tercero" : "Entrega al cliente"}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("");
+    ? `<tr><td>${escapeHtml(item.medio)}</td><td>${currentAccountReceiptInstrumentApplication(payment, item)}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td>${item.dolarCantidad ? `USD ${plainNumberValue(item.dolarCantidad)}` : "-"}</td><td>${item.dolarCotizacion ? moneyValue(item.dolarCotizacion) : "-"}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`
+    : `<tr><td>${escapeHtml(item.medio)}</td><td>${currentAccountReceiptInstrumentApplication(payment, item)}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("");
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(receiptTitle)}</title><style>
     body{font-family:Arial,sans-serif;margin:10mm;color:#173632} header{display:flex;align-items:center;gap:14px;border-bottom:2px solid #173632;padding-bottom:8px} img{width:76px;height:76px;object-fit:contain;background:#173632;padding:6px} h1{font-size:18px;margin:0} h2{font-size:13px;margin-top:14px} p{margin:3px 0;font-size:11px} table{width:100%;border-collapse:collapse;font-size:10px} th,td{border:1px solid #cbd7d4;padding:5px;text-align:left;vertical-align:top} th{background:#edf3f1} .amount{text-align:right;font-weight:700;white-space:nowrap}.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0}.summary div{border:1px solid #cbd7d4;background:#f8fbfa;padding:6px}.summary span{display:block;color:#52706b;font-size:9px}.summary strong{font-size:12px}.discount th{background:#f8ebe5}.discount-total{background:#fff3e8;font-weight:700}.net-total{background:#eaf2ff;font-weight:700}.history-title td{background:#edf3f1;font-weight:700}.history-total{background:#f8fbfa;font-weight:700}.current-delivery{background:#fff8ed} button{margin-top:14px;padding:8px 12px}@media print{@page{size:A4 portrait;margin:9mm}button{display:none}body{margin:0}}
   </style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${isFund ? "Comprobante de fondos disponibles del cliente" : payment.tipo === "COMPENSACION" ? "Comprobante de aplicacion de saldo disponible" : payment.tipo === "PAGO" ? "Comprobante de pago" : "Comprobante de cobro"}</h1><p><strong>${escapeHtml(payment.id)}</strong></p><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p></div></header>
   ${payment.anulado ? `<p><strong>COMPROBANTE ANULADO</strong></p>` : ""}
   ${showOriginal ? `<p><strong>VERSION ORIGINAL, ANTERIOR A LA RECTIFICACION</strong> | ${escapeHtml(payment.rectificacion.id)}</p>` : receiptVersion ? '<p><strong>VERSION RECTIFICADA</strong></p>' : ""}
-  <p><strong>Cliente:</strong> ${escapeHtml(payment.cliente)}</p><p><strong>Fecha:</strong> ${escapeHtml(payment.fecha)}</p><p><strong>Importe:</strong> ${moneyValue(payment.importe)}</p><p><strong>${payment.tipo === "COMPENSACION" ? "Medio utilizado" : isFund ? "Origen / referencia" : "Referencia"}:</strong> ${escapeHtml(payment.tipo === "COMPENSACION" ? `${payment.medio || "-"}${payment.referencia ? ` - ${payment.referencia}` : ""}` : payment.referencia || "-")}</p>
+  <p><strong>Cliente:</strong> ${escapeHtml(payment.cliente)}</p><p><strong>Fecha:</strong> ${escapeHtml(payment.fecha)}</p><p><strong>Importe:</strong> ${moneyValue(payment.importe)}</p><p><strong>${payment.tipo === "COMPENSACION" ? "Medio utilizado" : isFund ? "Origen / referencia" : "Referencia"}:</strong> ${escapeHtml(payment.tipo === "COMPENSACION" ? `${payment.medio || "-"}${payment.referencia ? ` - ${payment.referencia}` : ""}` : receiptReference)}</p>
   ${showOriginal ? "" : currentAccountPaymentCorrectionHtml(payment)}
   ${payment.cuentaAsociada || payment.tipoOrigen ? `<p><strong>Cuenta asociada:</strong> ${escapeHtml(payment.cuentaAsociada || "-")} &nbsp; <strong>Tipo de origen:</strong> ${escapeHtml(payment.tipoOrigen || "-")}</p>` : ""}
   <div class="summary">
@@ -8309,8 +8340,9 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
     ${balanceCredit ? `<div><span>${payment.tipo === "PAGO" ? "Adelanto a recuperar" : "Saldo a favor / anticipo"}</span><strong>${moneyValue(balanceCredit)}</strong></div>` : ""}
     <div><span>${isFund ? "Saldo disponible de este origen" : payment.tipo === "COMPENSACION" ? compensation?.label || "Saldo resultante informado" : "Control neto"}</span><strong>${moneyValue(isFund ? compensationRunningBalance(payment) : payment.tipo === "COMPENSACION" ? Math.abs(compensation?.runningBalance ?? compensation?.saldo ?? controlNet) : controlNet)}</strong></div>
   </div>
+  ${!showOriginal && payment.tipo === "PAGO" && pendingOnReceipt > 0.01 ? `<p><strong>Saldo pendiente de los vencimientos de este recibo: ${moneyValue(pendingOnReceipt)}</strong></p>` : ""}
   ${payment.tipo === "COMPENSACION" ? `<p><strong>Nota:</strong> Este comprobante deja constancia de que los gastos se pagan con fondos disponibles del cliente; no representa un pago realizado por Gonzalo Espinosa ni plata personal adicional del cliente.</p>` : isFund ? `<p><strong>Nota:</strong> Este importe ya formaba parte del pago ${escapeHtml(payment.sourcePaymentId || "registrado")}. Se controla como dinero depositado directamente al cliente y no duplica el cobro ni modifica nuevamente su cuenta corriente.</p><h2>Instrumento recibido por el cliente</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>` : `<h2>Detalle de instrumentos</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>`}
-  <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes pagados / vencimientos cancelados" : "Importes cobrados / vencimientos cancelados"}</h2>
+  <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes aplicados a cada vencimiento" : "Importes cobrados / vencimientos cancelados"}</h2>
   <table><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe aplicado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(paidImputations, "Sin vencimientos liquidados en este comprobante.")}</tbody></table>
   ${paidDeliveryHistory ? `<h2>Entregas realizadas a cuenta</h2><table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Importe</th><th>Estado</th></tr></thead><tbody>${paidDeliveryHistory}</tbody></table>` : ""}
   <h2>Descuentos aplicados</h2>
