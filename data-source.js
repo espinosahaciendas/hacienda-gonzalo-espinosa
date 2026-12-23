@@ -621,7 +621,8 @@ function allocatePaymentImputations(items, budget) {
 }
 
 function normalizeCompensationImputations(payment, movements, resolveMovementId = (id) => id) {
-  const minimum = String(payment?.compensationOriginId || "").startsWith("FONDO:") ? 0 : 0.01;
+  const partialRefund = payment?.rectificacion?.reciboReemplazo === payment?.id && payment?.rectificacion?.importeDevuelto > 0;
+  const minimum = String(payment?.compensationOriginId || "").startsWith("FONDO:") || partialRefund ? 0 : 0.01;
   const items = asArray(payment?.imputaciones)
     .map((item) => {
       const movement = movementForPaymentImputation(item, movements, resolveMovementId);
@@ -3926,8 +3927,10 @@ class BackupDataSource {
     const commissionTotal = [...selectedIds].reduce((sum, id) => sum + cents(byId.get(id).importe), 0);
     const chequeTotal = returned.reduce((sum, item) => sum + cents(item.importe), 0);
     const replacement = chequeTotal - commissionTotal;
-    if (replacement <= 0 || replacement !== cents(input.importe)) {
-      fail("El importe entregado no coincide con los e-cheqs devueltos menos las comisiones.");
+    const delivered = cents(input.importe);
+    const refund = delivered - replacement;
+    if (replacement <= 0 || refund < 0 || refund > commissionTotal) {
+      fail("El importe entregado debe estar entre el neto del reemplazo y el total de e-cheqs devueltos. La diferencia solo puede cubrir la devolucion de estas comisiones.");
     }
     const id = `RECT-${paymentId}`;
     const now = new Date().toISOString();
@@ -3940,8 +3943,15 @@ class BackupDataSource {
       };
     };
     const restoredBalances = new Map();
+    const refunds = [];
     const moved = [];
-    for (const [sourceId, ids] of discountGroups) {
+    const sources = [...discountGroups.entries()].sort(([a], [b]) => {
+      const dateA = parseDateLoose(actuals.get(a)?.fecha)?.getTime() || 0;
+      const dateB = parseDateLoose(actuals.get(b)?.fecha)?.getTime() || 0;
+      return dateA - dateB || a.localeCompare(b);
+    });
+    let refundRemaining = refund;
+    for (const [sourceId, ids] of sources) {
       const source = payments.find((payment) => payment.id === sourceId);
       const raw = checkPayment(source);
       const selected = raw.filter((item) => ids.has(String(item.movementId || item.rowId)));
@@ -3953,10 +3963,13 @@ class BackupDataSource {
         || dues.length !== 1 || cents(due.importe) - releases <= 1 || restoredBalances.has(dueId)) {
         fail("No se puede identificar un unico vencimiento original para devolver estos descuentos.");
       }
-      record(source, { importeLiberado: releases / 100 });
+      const refundApplied = Math.min(releases, refundRemaining);
+      refundRemaining -= refundApplied;
+      if (refundApplied) refunds.push({ movementId: dueId, importe: refundApplied / 100 });
+      record(source, { importeLiberado: releases / 100, importeDevuelto: refundApplied / 100 });
       source.imputaciones = raw.filter((item) => !selected.includes(item))
         .map((item) => item === due ? { ...item, importe: (cents(item.importe) - releases) / 100 } : item);
-      restoredBalances.set(dueId, releases);
+      restoredBalances.set(dueId, releases - refundApplied);
       moved.push(...selected);
     }
     const invoice = this.addCommissionInvoice(data, {
@@ -3964,14 +3977,15 @@ class BackupDataSource {
       observacion: `Comisiones aplicadas en ${id}`, movimientos: [...selectedIds]
     });
     if (cents(invoice.total) !== commissionTotal) fail("La factura no coincide con las comisiones liberadas.");
-    record(clientPayment, { recibosOrigen: [...discountGroups.keys()], instrumentosDevueltos: returned, importeComisiones: commissionTotal / 100 });
+    record(clientPayment, { recibosOrigen: [...discountGroups.keys()], instrumentosDevueltos: returned,
+      importeComisiones: commissionTotal / 100, importeDevuelto: refund / 100, saldoDevolucion: (commissionTotal - refund) / 100 });
     clientPayment.instrumentos = instruments.filter((_, i) => !chosen.has(i)).concat({
       id: `INST-${id}`, aplicacion: "CLIENTE", medio: medium, fecha: formatDateLocal(date),
-      referencia: reference, importe: replacement / 100
+      referencia: reference, importe: delivered / 100
     });
-    clientPayment.importe = (cents(clientPayment.importe) - commissionTotal) / 100;
+    clientPayment.importe = (cents(clientPayment.importe) - chequeTotal + delivered) / 100;
     if (clientPayment.importeFirmado !== undefined && clientPayment.importeFirmado !== "") clientPayment.importeFirmado = clientPayment.importe;
-    clientPayment.imputaciones = clientPayment.imputaciones.concat(moved);
+    clientPayment.imputaciones = clientPayment.imputaciones.concat(moved, refunds);
 
     const after = buildAccountData(data);
     const pendingById = new Map(after.movimientos.map((row) => [row.id, cents(row.importePendiente)]));
@@ -3980,7 +3994,7 @@ class BackupDataSource {
       fail("La rectificacion afectaria otros saldos o no dejaria la factura pagada. No se hizo ningun cambio.");
     }
     this.saveData(data);
-    return { id, factura: invoice.numero, saldoAFavor: commissionTotal / 100 };
+    return { id, factura: invoice.numero, importeDevuelto: refund / 100, saldoAFavor: (commissionTotal - refund) / 100 };
   }
 
   async anularPagoCobro(paymentId) {
