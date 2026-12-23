@@ -1002,6 +1002,13 @@ async function handleApi(req, res) {
     return;
   }
 
+  const replaceChequesMatch = parsed.pathname.match(/^\/api\/cuenta-corriente\/pagos-cobros\/([^/]+)\/rectificar-echeqs$/);
+  if (replaceChequesMatch && req.method === "POST") {
+    const body = await readBody(req);
+    sendJson(res, 200, { item: await dataSource.replacePaymentCheques(decodeURIComponent(replaceChequesMatch[1]), body) });
+    return;
+  }
+
   const anularPagoCobroMatch = parsed.pathname.match(/^\/api\/cuenta-corriente\/pagos-cobros\/([^/]+)\/anular$/);
   if (anularPagoCobroMatch && req.method === "POST") {
     sendJson(res, 200, { item: await dataSource.anularPagoCobro(decodeURIComponent(anularPagoCobroMatch[1])) });

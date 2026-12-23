@@ -2790,6 +2790,12 @@ class BackupDataSource {
 
   async saveCommissionInvoice(input) {
     const data = this.readData();
+    const saved = this.addCommissionInvoice(data, input);
+    this.saveData(data);
+    return saved;
+  }
+
+  addCommissionInvoice(data, input) {
     const cuenta = buildAccountData(data);
     const cliente = normalizeText(input.cliente);
     const numero = normalizeText(input.numero);
@@ -2855,7 +2861,6 @@ class BackupDataSource {
     };
     data.commissionInvoices = asArray(data.commissionInvoices);
     data.commissionInvoices.push(saved);
-    this.saveData(data);
     return saved;
   }
 
@@ -3849,6 +3854,134 @@ class BackupDataSource {
     return counterparty ? { ...saved, contrapartida: counterparty } : saved;
   }
 
+  async replacePaymentCheques(paymentId, input) {
+    const data = structuredClone(this.readData());
+    const payments = asArray(data.currentAccountPayments);
+    const before = buildAccountData(data);
+    const byId = new Map(before.movimientos.map((row) => [row.id, row]));
+    const actuals = new Map(before.pagos.map((row) => [row.id, row]));
+    const cents = (value) => Math.round(parseMoney(value) * 100);
+    const fail = (message) => { throw Object.assign(new Error(message), { statusCode: 409 }); };
+    const clientPayment = payments.find((payment) => payment.id === paymentId);
+    const client = normalizeKey(clientPayment?.cliente);
+    const checkPayment = (payment) => {
+      if (!client || !payment || payment.anulado || payment.tipo !== "PAGO" || normalizeKey(payment.cliente) !== client
+        || payment.rectificacion || /-CP$/.test(payment.id) || payments.some((row) => !row.anulado
+          && (row.id === `${payment.id}-CP` || row.sourcePaymentId === payment.id))) {
+        fail("Solo se pueden rectificar pagos vigentes del mismo cliente, sin rectificaciones, contrapartidas ni fondos vinculados.");
+      }
+      const raw = asArray(payment.imputaciones);
+      const active = actuals.get(payment.id)?.imputaciones || [];
+      if (!raw.length || raw.length !== active.length || raw.some((item, i) =>
+        String(item.movementId || item.rowId) !== String(active[i].movementId) || cents(item.importe) !== cents(active[i].importe)
+        || !byId.has(active[i].movementId) || normalizeKey(byId.get(active[i].movementId).cliente) !== client)) {
+        fail("Las imputaciones originales no coinciden con las activas. No se hizo ningun cambio.");
+      }
+      const net = active.reduce((sum, item) => sum - Math.sign(byId.get(item.movementId).importe) * cents(item.importe), 0);
+      if (net !== cents(signedPayment(payment)) || net !== cents(payment.importe) || cents(payment.saldoFavor)) {
+        fail("El pago tiene un saldo adicional o no concilia con sus imputaciones.");
+      }
+      return raw;
+    };
+    checkPayment(clientPayment);
+    const instruments = asArray(clientPayment.instrumentos);
+    const requested = asArray(input.instrumentos);
+    const chosen = new Set(requested.map((item) => item.index));
+    if (!requested.length || chosen.size !== requested.length || instruments.reduce((sum, item) => sum + cents(item.importe), 0) !== cents(clientPayment.importe)) {
+      fail("Seleccione los e-cheqs devueltos de un pago con instrumentos conciliados.");
+    }
+    const returned = requested.map((item) => {
+      const original = instruments[item.index];
+      if (!Number.isInteger(item.index) || !original || normalizeKey(original.medio) !== "E-CHEQ"
+        || normalizeKey(original.aplicacion) === "GASTO" || !/^E\d+/i.test(original.referencia || "")
+        || original.referencia !== item.referencia || cents(original.importe) <= 0 || cents(original.importe) !== cents(item.importe)) {
+        fail("Los instrumentos seleccionados no son e-cheqs de entrega vigentes o cambiaron. Actualice la cuenta.");
+      }
+      return original;
+    });
+    const number = normalizeText(input.numero);
+    const date = parseDateLoose(input.fecha);
+    const invoiceDate = parseDateLoose(input.fechaFactura);
+    const medium = normalizeText(input.medio);
+    const reference = normalizeText(input.referencia);
+    if (!number || !date || !invoiceDate || !reference || !["Efectivo", "Transferencia", "Deposito"].includes(medium)
+      || asArray(data.commissionInvoices).some((invoice) => !invoice.anulado
+        && normalizeKey(invoice.numero) === normalizeKey(number) && normalizeKey(invoice.cliente) === client)) {
+      fail("Complete las fechas, el medio, la referencia y un numero de factura no registrado para este cliente.");
+    }
+    const discountGroups = new Map();
+    const selectedIds = new Set();
+    for (const item of asArray(input.comisiones)) {
+      const row = byId.get(item.movementId);
+      if (selectedIds.has(item.movementId) || item.pagoId === paymentId || !row || row.origen !== "COMISION"
+        || !normalizeKey(row.concepto).includes("COMISION SOBRE FACTURADO") || cents(row.importe) <= 1
+        || row.facturaComisionId || cents(row.importePendiente) || cents(row.importe) !== cents(item.importe)) {
+        fail("Seleccione solo comisiones sobre facturado, enteramente descontadas y todavia sin factura vinculada.");
+      }
+      selectedIds.add(item.movementId);
+      if (!discountGroups.has(item.pagoId)) discountGroups.set(item.pagoId, new Set());
+      discountGroups.get(item.pagoId).add(item.movementId);
+    }
+    if (!selectedIds.size) fail("Seleccione las comisiones originales a liberar.");
+    const commissionTotal = [...selectedIds].reduce((sum, id) => sum + cents(byId.get(id).importe), 0);
+    const chequeTotal = returned.reduce((sum, item) => sum + cents(item.importe), 0);
+    const replacement = chequeTotal - commissionTotal;
+    if (replacement <= 0 || replacement !== cents(input.importe)) {
+      fail("El importe entregado no coincide con los e-cheqs devueltos menos las comisiones.");
+    }
+    const id = `RECT-${paymentId}`;
+    const now = new Date().toISOString();
+    const record = (payment, detail = {}) => {
+      payment.rectificacion = {
+        id, fecha: formatDateLocal(date), creadaEn: now, reciboReemplazo: paymentId, factura: number,
+        original: { importe: payment.importe, importeFirmado: payment.importeFirmado, instrumentos: payment.instrumentos, imputaciones: payment.imputaciones },
+        ...detail
+      };
+    };
+    const restoredBalances = new Map();
+    const moved = [];
+    for (const [sourceId, ids] of discountGroups) {
+      const source = payments.find((payment) => payment.id === sourceId);
+      const raw = checkPayment(source);
+      const selected = raw.filter((item) => ids.has(String(item.movementId || item.rowId)));
+      const releases = selected.reduce((sum, item) => sum + cents(item.importe), 0);
+      const dues = raw.filter((item) => byId.get(item.movementId || item.rowId).importe < 0);
+      const due = dues[0];
+      const dueId = due?.movementId || due?.rowId;
+      if (selected.length !== ids.size || selected.some((item) => cents(item.importe) !== cents(byId.get(item.movementId || item.rowId).importe))
+        || dues.length !== 1 || cents(due.importe) - releases <= 1 || restoredBalances.has(dueId)) {
+        fail("No se puede identificar un unico vencimiento original para devolver estos descuentos.");
+      }
+      record(source, { importeLiberado: releases / 100 });
+      source.imputaciones = raw.filter((item) => !selected.includes(item))
+        .map((item) => item === due ? { ...item, importe: (cents(item.importe) - releases) / 100 } : item);
+      restoredBalances.set(dueId, releases);
+      moved.push(...selected);
+    }
+    const invoice = this.addCommissionInvoice(data, {
+      id: `FCOM-${id}`, cliente: clientPayment.cliente, numero: number, fecha: input.fechaFactura,
+      observacion: `Comisiones aplicadas en ${id}`, movimientos: [...selectedIds]
+    });
+    if (cents(invoice.total) !== commissionTotal) fail("La factura no coincide con las comisiones liberadas.");
+    record(clientPayment, { recibosOrigen: [...discountGroups.keys()], instrumentosDevueltos: returned, importeComisiones: commissionTotal / 100 });
+    clientPayment.instrumentos = instruments.filter((_, i) => !chosen.has(i)).concat({
+      id: `INST-${id}`, aplicacion: "CLIENTE", medio: medium, fecha: formatDateLocal(date),
+      referencia: reference, importe: replacement / 100
+    });
+    clientPayment.importe = (cents(clientPayment.importe) - commissionTotal) / 100;
+    if (clientPayment.importeFirmado !== undefined && clientPayment.importeFirmado !== "") clientPayment.importeFirmado = clientPayment.importe;
+    clientPayment.imputaciones = clientPayment.imputaciones.concat(moved);
+
+    const after = buildAccountData(data);
+    const pendingById = new Map(after.movimientos.map((row) => [row.id, cents(row.importePendiente)]));
+    if (after.commissionInvoices.find((row) => row.id === invoice.id)?.saldoPendiente !== 0
+      || before.movimientos.some((row) => !row.paymentId && pendingById.get(row.id) !== cents(row.importePendiente) + (restoredBalances.get(row.id) || 0))) {
+      fail("La rectificacion afectaria otros saldos o no dejaria la factura pagada. No se hizo ningun cambio.");
+    }
+    this.saveData(data);
+    return { id, factura: invoice.numero, saldoAFavor: commissionTotal / 100 };
+  }
+
   async anularPagoCobro(paymentId) {
     const data = this.readData();
     const payments = asArray(data.currentAccountPayments);
@@ -3859,6 +3992,9 @@ class BackupDataSource {
       const error = new Error("No se encontro el comprobante de pago / cobro.");
       error.statusCode = 404;
       throw error;
+    }
+    if (affected.some((payment) => payment.rectificacion)) {
+      throw Object.assign(new Error("Este pago forma parte de una rectificacion vinculada y no se puede anular por separado."), { statusCode: 409 });
     }
     const fundOrigin = affected.find((payment) => normalizeKey(payment.tipo) === "FONDO");
     if (fundOrigin) {
@@ -4076,6 +4212,7 @@ class PostgresJsonDataSource extends BackupDataSource {
   async updateMovimientoExterno(movementId, input) { return this.withRemoteData(() => super.updateMovimientoExterno(movementId, input), true); }
   async deleteMovimientoExterno(movementId) { return this.withRemoteData(() => super.deleteMovimientoExterno(movementId), true); }
   async savePagoCobro(input) { return this.withRemoteData(() => super.savePagoCobro(input), true); }
+  async replacePaymentCheques(id, input) { return this.withRemoteData(() => super.replacePaymentCheques(id, input), true); }
   async anularPagoCobro(paymentId) { return this.withRemoteData(() => super.anularPagoCobro(paymentId), true); }
   async exportBackup() { return this.withRemoteData(() => super.exportBackup()); }
 }
