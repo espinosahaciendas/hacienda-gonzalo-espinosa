@@ -6851,7 +6851,7 @@ function renderCuentaCorriente() {
           ? (state.cuenta.pagos || []).find((item) => item.id === movement.paymentId)
           : null;
         const baseActions = movement.paymentId
-          ? `<button type="button" class="small-button" data-cc-payment-receipt="${escapeHtml(movement.paymentId)}">Ver comprobante</button> <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${movement.estado === "ANULADO" ? "" : ` <button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
+          ? `<button type="button" class="small-button" data-cc-payment-receipt="${escapeHtml(movement.paymentId)}">Ver comprobante</button> <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${payment?.rectificacion ? ' <span class="subtle">Rectificado</span>' : movement.estado === "ANULADO" ? "" : ` ${payment?.tipo === "PAGO" && payment.instrumentos?.some(canReplaceCurrentAccountCheque) ? `<button type="button" class="small-button" data-cc-replace-cheques="${escapeHtml(movement.paymentId)}">Rectificar e-cheqs</button> ` : ""}<button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
           : movement.operacion
             ? `<button type="button" class="small-button" data-cc-operation-report="${escapeHtml(movement.operacion)}">Ver comprobante</button>`
             : externalMovementActions(movement);
@@ -8045,6 +8045,99 @@ async function saveExternalCurrentAccountMovement() {
   }
 }
 
+function canReplaceCurrentAccountCheque(item) {
+  return normalizeSearch(item.medio) === "e-cheq" && item.aplicacion !== "GASTO" && /^E\d+/i.test(item.referencia || "");
+}
+
+function openCurrentAccountChequeReplacement(paymentId) {
+  const payment = (state.cuenta?.pagos || []).find((row) => row.id === paymentId);
+  if (!payment || payment.anulado || payment.rectificacion) return;
+  const dialog = $("#cc-cheque-replacement");
+  const form = $("#cc-cheque-replacement-form");
+  form.reset();
+  form.dataset.paymentId = paymentId;
+  $("#cc-cheque-replacement-title").textContent = `Rectificar e-cheqs | ${paymentId} | ${payment.cliente}`;
+  $("#cc-cheque-replacement-message").textContent = "";
+  $("#cc-cheque-replacement-instruments").innerHTML = (payment.instrumentos || []).map((item, index) => canReplaceCurrentAccountCheque(item)
+    ? `<tr><td><input type="checkbox" data-cheque-index="${index}" data-importe="${Number(item.importe)}" aria-label="${escapeHtml(item.referencia)}"></td>
+      <td>${escapeHtml(item.referencia)}</td><td>${escapeHtml(item.fecha || "-")}</td><td>${moneyValue(item.importe)}</td></tr>`
+    : "").join("");
+  const movements = new Map((state.cuenta.movimientos || []).map((row) => [row.id, row]));
+  const candidates = state.cuenta.pagos.filter((row) => row.id !== paymentId && row.tipo === "PAGO" && !row.anulado
+    && !row.rectificacion && normalizeAccountName(row.cliente) === normalizeAccountName(payment.cliente))
+    .flatMap((row) => (row.imputaciones || []).filter((item) => {
+      const movement = movements.get(item.movementId);
+      return item.origen === "COMISION" && normalizeSearch(item.concepto).includes("comision sobre facturado")
+        && !movement?.facturaComisionId && movement?.estado === "IMPUTADO"
+        && Number(item.importe) === Number(item.importeOriginal);
+    }).map((item) => `<tr><td><input type="checkbox" data-commission-receipt="${escapeHtml(row.id)}"
+      data-movement-id="${escapeHtml(item.movementId)}" data-importe="${Number(item.importe)}" aria-label="${escapeHtml(item.concepto)}"></td>
+      <td>${escapeHtml(row.id)}<br><small>${escapeHtml(row.fecha || "-")}</small></td><td>${escapeHtml(item.concepto)}</td><td>${moneyValue(item.importe)}</td></tr>`));
+  $("#cc-cheque-replacement-commissions").innerHTML = candidates.join("") || '<tr><td colspan="4">Sin comisiones elegibles para rectificar.</td></tr>';
+  renderCurrentAccountChequeReplacementTotal();
+  dialog.showModal();
+}
+
+function renderCurrentAccountChequeReplacementTotal() {
+  const sum = (selector) => $all(`#cc-cheque-replacement-form ${selector}:checked`).reduce((total, row) => total + Math.round(Number(row.dataset.importe) * 100), 0) / 100;
+  const cheques = sum("[data-cheque-index]");
+  const commissions = sum("[data-commission-receipt]");
+  $("#cc-cheque-replacement-summary").textContent = `E-cheqs: ${moneyValue(cheques)} | Comisiones y saldo a devolver: ${moneyValue(commissions)} | Entrega neta esperada: ${moneyValue(cheques - commissions)}`;
+}
+
+async function saveCurrentAccountChequeReplacement(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const payment = (state.cuenta?.pagos || []).find((row) => row.id === form.dataset.paymentId);
+  const message = $("#cc-cheque-replacement-message");
+  if (!payment || payment.anulado || payment.rectificacion) {
+    message.textContent = "El recibo cambio. Cierre y actualice la cuenta.";
+    return;
+  }
+  const payload = Object.fromEntries(new FormData(form));
+  payload.importe = parseMoneyInput(payload.importe);
+  payload.instrumentos = [...form.querySelectorAll("[data-cheque-index]:checked")].map((row) => {
+    const index = Number(row.dataset.chequeIndex);
+    return { index, referencia: payment.instrumentos[index].referencia, importe: Number(row.dataset.importe) };
+  });
+  payload.comisiones = [...form.querySelectorAll("[data-commission-receipt]:checked")].map((row) => ({
+    pagoId: row.dataset.commissionReceipt, movementId: row.dataset.movementId, importe: Number(row.dataset.importe)
+  }));
+  if (!payload.instrumentos.length || !payload.comisiones.length) {
+    message.textContent = "Seleccione los e-cheqs y las comisiones.";
+    return;
+  }
+  if (!window.confirm("Se reemplazaran los e-cheqs elegidos y la factura se aplicara con ese descuento. Las comisiones retiradas de los recibos anteriores quedaran como saldo a favor del cliente. ¿Confirmar?")) return;
+  button.disabled = true;
+  try {
+    const { item } = await fetchJson(`/api/cuenta-corriente/pagos-cobros/${encodeURIComponent(payment.id)}/rectificar-echeqs`, {
+      method: "POST", body: JSON.stringify(payload)
+    });
+    $("#cc-cheque-replacement").close();
+    await reloadCurrentAccount();
+    window.alert(`Rectificacion registrada: ${item.id}. Saldo a favor: ${moneyValue(item.saldoAFavor)}.`);
+  } catch (error) {
+    if ($("#cc-cheque-replacement").open) message.textContent = error.message;
+    else window.alert(`La rectificacion se registro, pero no se pudo actualizar la vista: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function currentAccountPaymentCorrectionHtml(payment) {
+  const correction = payment.rectificacion;
+  if (!correction) return "";
+  const links = correction.recibosOrigen?.join(", ") || correction.reciboReemplazo;
+  const returned = (correction.instrumentosDevueltos || []).map((item) => `${escapeHtml(item.referencia)}: ${moneyValue(item.importe)}`).join(" / ");
+  return `<p><strong>Rectificacion ${escapeHtml(correction.id)} | ${escapeHtml(correction.fecha)}</strong><br>
+    Factura ${escapeHtml(correction.factura)} | Recibos vinculados: ${escapeHtml(links)}
+    ${returned ? `<br>E-cheqs devueltos: ${returned}` : ""}
+    ${correction.importeLiberado ? `<br>Descuento devuelto al saldo del cliente: ${moneyValue(correction.importeLiberado)}` : ""}
+  </p>`;
+}
+
 function printCurrentAccountReceipt(payment, autoPrint = false) {
   const popup = window.open("", "_blank", "width=900,height=800");
   if (!popup) return;
@@ -8147,6 +8240,7 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
   <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes pagados / vencimientos cancelados" : "Importes cobrados / vencimientos cancelados"}</h2>
   <table><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe aplicado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(paidImputations, "Sin vencimientos liquidados en este comprobante.")}</tbody></table>
   ${paidDeliveryHistory ? `<h2>Entregas realizadas a cuenta</h2><table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Importe</th><th>Estado</th></tr></thead><tbody>${paidDeliveryHistory}</tbody></table>` : ""}
+  ${currentAccountPaymentCorrectionHtml(payment)}
   <h2>Descuentos aplicados</h2>
   <table class="discount"><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe descontado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(discountImputations, "Sin descuentos aplicados.")}<tr class="discount-total"><td colspan="4">Total descuentos / comisiones</td><td class="amount">${moneyValue(discountTotal)}</td><td></td></tr><tr class="net-total"><td colspan="4">${instrumentExpenseTotal ? "Total instrumentos emitidos" : "Neto del comprobante"}</td><td class="amount">${moneyValue(instrumentTotal || payment.importe)}</td><td></td></tr></tbody></table>
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
@@ -13002,6 +13096,9 @@ async function init() {
   $("#cc-due-date-from").addEventListener("change", renderCuentaCorriente);
   $("#cc-due-date-to").addEventListener("change", renderCuentaCorriente);
   $("#cc-commission-invoice-save")?.addEventListener("click", generateClientCommissionInvoice);
+  $("#cc-cheque-replacement-form").addEventListener("submit", saveCurrentAccountChequeReplacement);
+  $("#cc-cheque-replacement-form").addEventListener("change", renderCurrentAccountChequeReplacementTotal);
+  $("#cc-cheque-replacement-close").addEventListener("click", () => $("#cc-cheque-replacement").close());
   $("#cc-commission-credit-body").addEventListener("click", (event) => {
     const button = event.target.closest("[data-commission-credit-invoice]");
     if (button) openCommissionCreditNote(button.dataset.commissionCreditInvoice);
@@ -13532,6 +13629,11 @@ async function init() {
     const listDocumentButton = event.target.closest("[data-document-list]");
     if (listDocumentButton) {
       openDocumentsForMovement(JSON.parse(decodeURIComponent(listDocumentButton.dataset.documentList)));
+      return;
+    }
+    const replacementButton = event.target.closest("[data-cc-replace-cheques]");
+    if (replacementButton) {
+      openCurrentAccountChequeReplacement(replacementButton.dataset.ccReplaceCheques);
       return;
     }
     const receiptButton = event.target.closest("[data-cc-payment-receipt]");
