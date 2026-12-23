@@ -7037,9 +7037,25 @@ function populateCommissionistClients() {
 }
 
 async function reloadCurrentAccount() {
-  state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen"));
+  state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen", { cache: "no-store" }));
   renderMetrics();
   renderCuentaCorriente();
+}
+
+async function refreshCurrentAccountView(event) {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  const status = $("#cc-refresh-status");
+  button.disabled = true;
+  status.textContent = "Actualizando...";
+  try {
+    await reloadCurrentAccount();
+    status.textContent = "Cuenta actualizada.";
+  } catch (error) {
+    status.textContent = `No se pudo actualizar: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderCommissionCreditNotes(words) {
@@ -13295,6 +13311,7 @@ async function init() {
   $all("[data-cc-tab]").forEach((button) => {
     button.addEventListener("click", () => setCurrentAccountTab(button.dataset.ccTab));
   });
+  $("#cc-refresh-account").addEventListener("click", refreshCurrentAccountView);
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
   $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
   $("#cc-operation-list").addEventListener("click", (event) => {
