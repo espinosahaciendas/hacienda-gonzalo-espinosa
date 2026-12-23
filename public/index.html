@@ -2229,7 +2229,7 @@
             <label>Buscar cliente / consignataria<input id="cc-client-search" list="cc-client-list" autocomplete="off" placeholder="Escribir razon social, CUIT o concepto"></label>
             <label>Palabra clave dentro de la cuenta<input id="cc-keyword-filter" autocomplete="off" placeholder="Comprobante, concepto, 75 cabezas"></label>
             <label>Estado<select id="cc-status-filter"><option value="TODOS">Todos</option><option value="PENDIENTE">Pendientes</option><option value="PARCIAL">Parciales</option><option value="IMPUTADO">Imputados</option><option value="ANULADO">Anulados</option></select></label>
-            <label>Concepto<select id="cc-concept-filter"><option value="TODOS">Todos</option><option value="COMISION">Comisiones pendientes</option></select></label>
+            <label>Concepto<select id="cc-concept-filter"><option value="TODOS">Todos</option><option value="COMISION">Comisiones pendientes</option><option value="COBRO_CONSIGNATARIA" hidden disabled>A recibir de la consignataria</option></select></label>
             <label>Tipo de operacion<select id="cc-operation-type-filter"><option value="TODOS">Todas</option><option value="DIRECTA">Directas</option><option value="CONSIGNADA">Consignadas</option></select></label>
             <label>Vencimiento<select id="cc-due-filter"><option value="TODOS">Todos</option><option value="VENCIDOS">Vencidos</option><option value="7">Proximos 7 dias</option><option value="15">Proximos 15 dias</option><option value="30">Proximos 30 dias</option></select></label>
             <label>Fecha desde<input id="cc-date-from" type="date"></label>
@@ -2386,6 +2386,7 @@
           <div class="cc-summary-strip">
             <div><span>Cliente</span><strong id="cc-selected-client">Todos</strong></div>
             <div><span>Saldo</span><strong id="cc-selected-balance">$ 0,00</strong></div>
+            <div id="cc-consignee-receivable-card" hidden><span>A recibir de la consignataria</span><strong id="cc-consignee-receivable-total">$ 0,00</strong></div>
             <div><span>Movimientos</span><strong id="cc-selected-count">0</strong></div>
           </div>
           <div class="cc-subpanel" id="cc-associated-balance-panel" hidden>
@@ -3041,7 +3042,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=cuenta-vencimientos-animales"></script>
+  <script src="/app.js?v=cobros-por-consignataria"></script>
   </body>
 </html>
 

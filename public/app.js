@@ -6154,8 +6154,31 @@ function getExactCurrentAccountCommissionist(query) {
 
 function movementConsigneeKey(movement) {
   const isConsigneeOwnMovement = String(movement.origen || "").toUpperCase() === "CONSIGNATARIA";
-  if (!movement.consignatariaCuenta && !isConsigneeOwnMovement) return "";
+  if (!movement.consignatariaCuenta && !isConsigneeOwnMovement && !isConsigneeLinkedPending(movement)) return "";
   return normalizeSearch(movement.consignataria || movement.cliente);
+}
+
+function isConsigneeBuyerReceivable(movement) {
+  const origin = String(movement.origen || "").toUpperCase();
+  const status = String(movement.estado || "").toUpperCase();
+  const settledParty = String(movement.parteLiquidadaVencimiento || "").toUpperCase();
+  const amount = pendingSignedAmount(movement);
+  const operationType = normalizeSearch(movement.tipoOperacion);
+  return Boolean(movement.operacion && movement.consignataria && movement.comprador && !movement.paymentId && !movement.tipoAjuste)
+    && (operationType.includes("consignada") || operationType.includes("anticipada"))
+    && (origin === "OPERACION" || origin === "FACTURACION_PARCIAL")
+    && (status === "PENDIENTE" || status === "PARCIAL")
+    && amount > 0 && normalizeSearch(movement.cliente) === normalizeSearch(movement.comprador)
+    && (movement.consignatariaCuenta || settledParty === "VENDEDOR");
+}
+
+function isConsigneeLinkedPending(movement) {
+  return !movement.consignatariaCuenta && isConsigneeBuyerReceivable(movement);
+}
+
+function consigneeBuyerReceivableTotal(rows) {
+  return rows.reduce((total, movement) => total
+    + (isConsigneeBuyerReceivable(movement) ? Math.round(pendingSignedAmount(movement) * 100) : 0), 0) / 100;
 }
 
 function isConsigneeOwnCharge(movement) {
@@ -6167,7 +6190,9 @@ function isConsigneeInformationalDue(movement) {
 }
 
 function isCommissionPendingMovement(movement, viewMode = "CLIENTE") {
-  if (viewMode === "CONSIGNATARIA") return isConsigneeOwnCharge(movement) || Boolean(movementCommissionistAccountKey(movement));
+  if (viewMode === "CONSIGNATARIA") {
+    return !isConsigneeBuyerReceivable(movement) && (isConsigneeOwnCharge(movement) || Boolean(movementCommissionistAccountKey(movement)));
+  }
   if (viewMode === "COMISIONISTA") {
     if (isCommissionistSourceOperation(movement)) return !isCommissionistSourceLiquidated(movement);
     return Boolean(commissionistDetailFromObservation(movement?.observacion));
@@ -6324,6 +6349,9 @@ function currentAccountConceptText(movement, viewMode) {
   if (isConsigneeOwnCharge(movement)) {
     return `Comision / diferencia pendiente de Gonzalo Espinosa${movement.contraparte ? ` - por ${movement.contraparte}` : ""}${invoiceSuffix}`;
   }
+  if (isConsigneeBuyerReceivable(movement)) {
+    return `A recibir via consignataria - ${movement.concepto || "-"}`;
+  }
   if (isConsigneeInformationalDue(movement)) {
     const action = Number(movement.importe || 0) < 0 ? "La consignataria debe pagar a" : "La consignataria debe cobrar de";
     return `${action} ${movement.cliente || "-"} - ${movement.concepto || "-"}${invoiceSuffix}`;
@@ -6415,6 +6443,7 @@ function matchesCurrentAccountMovementStatus(movement, viewMode, filter) {
 function currentAccountBalanceMovements(movements, viewMode) {
   if (viewMode === "CONSIGNATARIA") {
     return (movements || [])
+      .filter((movement) => !isConsigneeBuyerReceivable(movement))
       .filter((movement) => !movement.facturaComisionId && !movement.facturaComision)
       .filter((movement) => isConsigneeOwnCharge(movement) || movementCommissionistAccountKey(movement));
   }
@@ -6648,7 +6677,9 @@ function externalMovementActions(movement) {
 
 function currentAccountQuickPaymentButton(movement) {
   if (!movement || movement.paymentId) return "";
-  if (($("#cc-view-mode")?.value || "") === "COMISIONISTA" && isCommissionistSourceOperation(movement)) return "";
+  const viewMode = $("#cc-view-mode")?.value || "";
+  if (viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement)) return "";
+  if (viewMode === "CONSIGNATARIA" && isConsigneeLinkedPending(movement)) return "";
   const status = String(movement.estado || "").toUpperCase();
   if (status === "IMPUTADO" || status === "ANULADO") return "";
   const amount = pendingSignedAmount(movement);
@@ -6755,7 +6786,11 @@ function renderCuentaCorriente() {
   const keywordWords = normalizeSearch($("#cc-keyword-filter")?.value || "").split(" ").filter(Boolean);
   const viewMode = $("#cc-view-mode").value;
   const statusFilter = $("#cc-status-filter").value;
-  const conceptFilter = $("#cc-concept-filter").value;
+  const conceptSelect = $("#cc-concept-filter");
+  const buyerReceivableOption = conceptSelect.querySelector('option[value="COBRO_CONSIGNATARIA"]');
+  buyerReceivableOption.hidden = buyerReceivableOption.disabled = viewMode !== "CONSIGNATARIA";
+  if (buyerReceivableOption.disabled && conceptSelect.value === "COBRO_CONSIGNATARIA") conceptSelect.value = "TODOS";
+  const conceptFilter = conceptSelect.value;
   const operationTypeFilter = $("#cc-operation-type-filter")?.value || "TODOS";
   const dueFilter = $("#cc-due-filter").value;
   const dateFrom = parseInputDate($("#cc-date-from").value);
@@ -6777,6 +6812,7 @@ function renderCuentaCorriente() {
         : matchesCurrentAccountClientSearch(movement, words, exactClient);
     if (!matchesEntity) return false;
     if (!matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter)) return false;
+    if (conceptFilter === "COBRO_CONSIGNATARIA" && !isConsigneeBuyerReceivable(movement)) return false;
     if (conceptFilter === "COMISION") {
       const commissionistSource = viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
       if (!isCommissionPendingMovement(movement, viewMode) || (String(movement.estado || "").toUpperCase() === "IMPUTADO" && !commissionistSource)) return false;
@@ -6803,6 +6839,9 @@ function renderCuentaCorriente() {
       : "Saldo";
   $("#cc-selected-balance").textContent = moneyValue(balance);
   $("#cc-selected-balance").className = amountClass(balance);
+  $("#cc-selected-balance").parentElement.hidden = conceptFilter === "COBRO_CONSIGNATARIA";
+  $("#cc-consignee-receivable-card").hidden = viewMode !== "CONSIGNATARIA" || conceptFilter === "COMISION";
+  $("#cc-consignee-receivable-total").textContent = moneyValue(consigneeBuyerReceivableTotal(movements));
   $("#cc-selected-count").textContent = movements.length;
   renderAssociatedAccountBalances({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
   renderClientFundsSummary(viewMode === "CLIENTE" ? exactClient : "");
@@ -6837,7 +6876,7 @@ function renderCuentaCorriente() {
   renderClientCommissionInvoicePanel(clientCommissionInvoiceRows(words, exactClient));
   $("#cc-due-title").textContent = viewMode === "CONSIGNATARIA" ? "Vencimientos de clientes y comisiones" : "Vencimientos pendientes";
   $("#cc-due-subtitle").textContent = viewMode === "CONSIGNATARIA"
-    ? "Incluye vencimientos informativos entre la consignataria y tus clientes, y comisiones pendientes a cobrar."
+    ? "Incluye vencimientos vinculados como informativos, separados de las comisiones pendientes."
     : "Ordenados por fecha de vencimiento.";
 
   const imputationsByMovement = currentAccountImputationsByMovement();
@@ -6867,7 +6906,8 @@ function renderCuentaCorriente() {
           <td>${escapeHtml(movement.fecha || "-")}</td>
           <td>${escapeHtml(movement.vencimiento || "-")}</td>
           <td>${escapeHtml(movement.cliente || "-")}</td>
-          <td>${escapeHtml(currentAccountMovementConceptForDisplay(movement, payment))}</td>
+          <td>${escapeHtml(viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)
+            ? currentAccountConceptText(movement, viewMode) : currentAccountMovementConceptForDisplay(movement, payment))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
           <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
@@ -6898,6 +6938,8 @@ function renderCuentaCorriente() {
         ? matchesCurrentAccountCommissionistSearch(movement, words, exactCommissionist)
         : matchesCurrentAccountClientSearch(movement, words, exactClient);
     if (!matchesEntity) return false;
+    if (conceptFilter === "COBRO_CONSIGNATARIA" && (!isConsigneeBuyerReceivable(movement)
+      || !matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter))) return false;
     if (conceptFilter === "COMISION" && !isCommissionPendingMovement(movement, viewMode)) return false;
     if (!matchesCurrentAccountOperationType(movement, operationTypeFilter)) return false;
     if (!matchesCurrentAccountKeyword(movement, keywordWords)) return false;
@@ -8392,6 +8434,7 @@ function matchesCurrentAccountReportFilters(movement, filters, includeDueFilter 
       : matchesCurrentAccountClientSearch(movement, filters.words, filters.exactClient);
   return matchesEntity
     && (filters.conceptFilter !== "COMISION" || isCommissionPendingMovement(movement, filters.viewMode))
+    && (filters.conceptFilter !== "COBRO_CONSIGNATARIA" || (filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)))
     && matchesCurrentAccountOperationType(movement, filters.operationTypeFilter)
     && matchesCurrentAccountKeyword(movement, filters.keywordWords || [])
     && (!filters.associatedAccount || normalizeSearch(movement.cuentaAsociada || "").includes(filters.associatedAccount))
@@ -8781,7 +8824,7 @@ function currentAccountOperationHeads(movement) {
 function currentAccountOperationCell(movement, known, viewMode) {
   const operation = escapeHtml(movement.operacion || "-");
   const heads = currentAccountOperationHeads(movement);
-  if (viewMode !== "CLIENTE" || !heads) return operation;
+  if ((viewMode !== "CLIENTE" && viewMode !== "CONSIGNATARIA") || !heads) return operation;
   if (known) {
     const key = JSON.stringify([movement.operacion, normalizeAccountName(movement.cliente), Math.sign(movement.importe)]);
     if (known.has(key)) return operation;
@@ -8908,7 +8951,9 @@ function printCurrentAccountReport(forcedType = "") {
   }
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
-  const title = type === "SALDOS" ? "Estado de cuenta completo" : type === "VENCIMIENTOS" ? "Estado de cuenta - vencimientos pendientes" : "Estado de cuenta - movimientos pendientes";
+  const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
+  const title = buyerReceivablesOnly ? "Pendientes a recibir de la consignataria"
+    : type === "SALDOS" ? "Estado de cuenta completo" : type === "VENCIMIENTOS" ? "Estado de cuenta - vencimientos pendientes" : "Estado de cuenta - movimientos pendientes";
   const allMovements = state.cuenta.movimientos || [];
   const rows = allMovements
     .filter((movement) => filters.statusFilter === "ANULADO" ? movement.estado === "ANULADO" : movement.estado !== "ANULADO")
@@ -8937,7 +8982,7 @@ function printCurrentAccountReport(forcedType = "") {
   const imputationsByMovement = currentAccountImputationsByMovement();
   const balances = new Map();
   rows.forEach((movement) => {
-    if (!movement.paymentId) {
+    if (!movement.paymentId && !(filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement))) {
       balances.set(movement.cliente, (balances.get(movement.cliente) || 0) + pendingSignedAmount(movement));
     }
   });
@@ -8954,7 +8999,7 @@ function printCurrentAccountReport(forcedType = "") {
     })
     .filter((item) => Math.abs(item.saldo) > 0.01 || Math.abs(item.total) > 0.01)
     .sort((a, b) => Math.abs(b.total || 0) - Math.abs(a.total || 0) || Math.abs(b.saldo) - Math.abs(a.saldo));
-  const balancesTable = type === "SALDOS" ? `<h2>Saldo por cliente</h2><table class="compact"><thead><tr><th>Cliente</th><th>Saldo interno</th><th>Disponible a cobrar</th><th>Comision s/facturado</th><th>Comision s/efectivo</th><th>Total comision</th></tr></thead><tbody>${balanceRows.length ? balanceRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.saldo < 0 ? "negative" : "positive"}">${moneyValue(item.saldo)}</td><td class="amount positive">${item.saldo < -0.01 ? moneyValue(Math.abs(item.saldo)) : "-"}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${Math.abs(item.total) > 0.01 ? moneyValue(item.total) : "-"}</td></tr>`).join("") : `<tr><td colspan="6">Sin saldos para los filtros aplicados.</td></tr>`}</tbody></table>` : "";
+  const balancesTable = type === "SALDOS" && !buyerReceivablesOnly ? `<h2>Saldo por cliente</h2><table class="compact"><thead><tr><th>Cliente</th><th>Saldo interno</th><th>Disponible a cobrar</th><th>Comision s/facturado</th><th>Comision s/efectivo</th><th>Total comision</th></tr></thead><tbody>${balanceRows.length ? balanceRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.saldo < 0 ? "negative" : "positive"}">${moneyValue(item.saldo)}</td><td class="amount positive">${item.saldo < -0.01 ? moneyValue(Math.abs(item.saldo)) : "-"}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${Math.abs(item.total) > 0.01 ? moneyValue(item.total) : "-"}</td></tr>`).join("") : `<tr><td colspan="6">Sin saldos para los filtros aplicados.</td></tr>`}</tbody></table>` : "";
   const commissionsTable = commissionRows.length ? `<h2>Comisiones pendientes</h2><table class="compact"><thead><tr><th>Cliente / productor</th><th>Sobre facturado</th><th>Sobre efectivo</th><th>Total pendiente</th></tr></thead><tbody>${commissionRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${moneyValue(item.total)}</td></tr>`).join("")}<tr><th>Total comisiones</th><th class="amount ${commissionTotals.facturado < 0 ? "negative" : "positive"}">${moneyValue(commissionTotals.facturado)}</th><th class="amount ${commissionTotals.efectivo < 0 ? "negative" : "positive"}">${moneyValue(commissionTotals.efectivo)}</th><th class="amount ${commissionTotal < 0 ? "negative" : "positive"}">${moneyValue(commissionTotal)}</th></tr></tbody></table>` : "";
   const expensesTable = type === "SALDOS" && filters.viewMode === "CLIENTE" && expenseRows.length ? `<h2>Gastos / descuentos incluidos</h2><table class="compact"><thead><tr><th>Concepto</th><th>Cantidad</th><th>Total descontado</th></tr></thead><tbody>${expenseRows.map((item) => `<tr><td>${escapeHtml(item.concept)}</td><td>${item.count}</td><td class="amount negative">-${moneyValue(item.total)}</td></tr>`).join("")}<tr><th colspan="2">Total gastos / descuentos</th><th class="amount negative">-${moneyValue(clientNetSummary.discounts)}</th></tr></tbody></table>` : "";
 
@@ -8969,12 +9014,18 @@ function printCurrentAccountReport(forcedType = "") {
   const issuedAt = new Date();
   const issuedFileDate = `${issuedAt.getFullYear()}-${String(issuedAt.getMonth() + 1).padStart(2, "0")}-${String(issuedAt.getDate()).padStart(2, "0")}`;
   const pdfTitle = safePdfTitle(title, filterLabel, issuedFileDate);
-  const clientSummaryCards = type === "SALDOS" && filters.viewMode === "CLIENTE"
+  const informationalBalance = filters.viewMode === "CONSIGNATARIA"
+    ? rows.filter((movement) => isConsigneeInformationalDue(movement) && !isConsigneeBuyerReceivable(movement))
+      .reduce((sum, movement) => sum + Math.abs(pendingSignedAmount(movement)), 0)
+    : pendingBalance;
+  const consigneeReceivablesCard = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION"
+    ? `<div class="net-card"><span>A recibir de la consignataria</span><strong>${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : "";
+  const clientSummaryCards = buyerReceivablesOnly ? "" : type === "SALDOS" && filters.viewMode === "CLIENTE"
     ? `<div><span>A cobrar por ventas</span><strong class="positive">${moneyValue(clientNetSummary.toCollect)}</strong></div><div><span>Gastos / descuentos</span><strong class="negative">-${moneyValue(clientNetSummary.discounts)}</strong></div><div class="net-card"><span>Disponible neto</span><strong class="${clientNetSummary.net >= 0 ? "positive" : "negative"}">${moneyValue(clientNetSummary.net)}</strong></div>`
-    : `<div><span>${filters.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes" : "Saldo pendiente real"}</span><strong>${moneyValue(accountBalance)}</strong></div><div><span>${filters.viewMode === "CONSIGNATARIA" ? "Vencimientos informativos" : "Saldo pendiente"}</span><strong>${moneyValue(pendingBalance)}</strong></div>`;
+    : `<div><span>${filters.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes" : "Saldo pendiente real"}</span><strong>${moneyValue(accountBalance)}</strong></div><div><span>${filters.viewMode === "CONSIGNATARIA" ? "Vencimientos informativos (sin netear)" : "Saldo pendiente"}</span><strong>${moneyValue(informationalBalance)}</strong></div>`;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(pdfTitle)}</title><style>${currentAccountReportStyles()}</style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${escapeHtml(title)}</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(issuedAt.toLocaleDateString("es-AR"))}</p></div></header>
-  <div class="summary"><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>Periodo</span><strong>${escapeHtml(periodLabel)}</strong></div>${clientSummaryCards}<div><span>Total imputado</span><strong>${moneyValue(applied)}</strong></div><div><span>Comisiones pendientes</span><strong>${moneyValue(commissionTotal)}</strong></div></div>
+  <div class="summary"><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>Periodo</span><strong>${escapeHtml(periodLabel)}</strong></div>${consigneeReceivablesCard}${clientSummaryCards}${buyerReceivablesOnly ? "" : `<div><span>Total imputado</span><strong>${moneyValue(applied)}</strong></div><div><span>Comisiones pendientes</span><strong>${moneyValue(commissionTotal)}</strong></div>`}</div>
   ${balancesTable}
   ${expensesTable}
   ${commissionsTable}
@@ -9083,6 +9134,7 @@ function printCurrentAccountDueReport(options = {}) {
         conceptFilter: "TODOS"
       }
     : currentFilters;
+  const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
   const quickRange = dueReportQuickRange(options.range);
   const hasForcedRange = Boolean(quickRange.dateFrom || quickRange.dateTo);
   const customRange = options.customRange || {};
@@ -9093,7 +9145,8 @@ function printCurrentAccountDueReport(options = {}) {
     ...filters,
     dateFrom: quickRange.dateFrom || customRange.from || panelRange.from || filters.dateFrom,
     dateTo: quickRange.dateTo || customRange.to || panelRange.to || filters.dateTo,
-    dueFilter: (hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS" : filters.dueFilter === "TODOS" && !filters.dateFrom && !filters.dateTo ? "7" : filters.dueFilter
+    dueFilter: (hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS"
+      : !buyerReceivablesOnly && filters.dueFilter === "TODOS" && !filters.dateFrom && !filters.dateTo ? "7" : filters.dueFilter
   };
   const baseFilters = { ...effectiveFilters, dateFrom: null, dateTo: null };
   const rows = (state.cuenta.movimientos || [])
@@ -9114,11 +9167,13 @@ function printCurrentAccountDueReport(options = {}) {
     });
   const groups = new Map();
   rows.forEach((movement) => {
+    const buyerReceivable = filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement);
     const key = [
       movement.vencimiento || "",
       movement.operacion || movement.id || "",
       movement.cliente || "",
-      movement.comprobante || ""
+      movement.comprobante || "",
+      buyerReceivable
     ].join("|");
     if (!groups.has(key)) {
       groups.set(key, {
@@ -9133,6 +9188,7 @@ function printCurrentAccountDueReport(options = {}) {
         comprobante: movement.comprobante || "",
         operacion: movement.operacion || "",
         cabezasOperacion: 0,
+        buyerReceivable,
         factura: 0,
         efectivo: 0
       });
@@ -9141,7 +9197,7 @@ function printCurrentAccountDueReport(options = {}) {
     item.cabezasOperacion = Math.max(item.cabezasOperacion, currentAccountOperationHeads(movement));
     const commissionistSource = filters.viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
     const amount = commissionistSource ? Number(movement.importeComision || 0) : signedPendingAmount(movement);
-    item.conceptos.add(commissionistSource ? currentAccountConceptText(movement, filters.viewMode) : dueReportBusinessLabel(movement));
+    item.conceptos.add(commissionistSource || buyerReceivable ? currentAccountConceptText(movement, filters.viewMode) : dueReportBusinessLabel(movement));
     if (movement.vendedor) item.contrapartes.add(`V: ${movement.vendedor}`);
     if (movement.comprador) item.contrapartes.add(`C: ${movement.comprador}`);
     if (movement.consignataria) item.contrapartes.add(`Consig.: ${movement.consignataria}`);
@@ -9156,6 +9212,7 @@ function printCurrentAccountDueReport(options = {}) {
     comprobante: Array.from(row.comprobantes).filter(Boolean).join(" / ") || row.comprobante || "-"
   }));
   const totals = dueRows.reduce((acc, row) => {
+    if (row.buyerReceivable) return acc;
     acc.factura += Number(row.factura || 0);
     acc.efectivo += Number(row.efectivo || 0);
     const total = Number(row.factura || 0) + Number(row.efectivo || 0);
@@ -9182,19 +9239,22 @@ function printCurrentAccountDueReport(options = {}) {
   const dueRowsHtml = rowsByDate.size
     ? Array.from(rowsByDate.entries()).map(([date, dateRows]) => {
         const dateTotals = dateRows.reduce((acc, row) => {
+          if (row.buyerReceivable) return acc;
           const total = Number(row.factura || 0) + Number(row.efectivo || 0);
           if (total > 0) acc.cobrar += total;
           if (total < 0) acc.pagar += Math.abs(total);
           return acc;
         }, { cobrar: 0, pagar: 0 });
         const dateSummary = [
+          dateRows.some((row) => row.buyerReceivable)
+            ? `A recibir via consignataria ${moneyValue(dateRows.filter((row) => row.buyerReceivable).reduce((sum, row) => sum + row.factura + row.efectivo, 0))}` : "",
           dateTotals.cobrar ? `A cobrar ${moneyValue(dateTotals.cobrar)}` : "",
           dateTotals.pagar ? `A pagar ${moneyValue(dateTotals.pagar)}` : ""
         ].filter(Boolean).join(" | ") || "Sin saldo";
         return `<tr class="date-row"><td colspan="6">${escapeHtml(date)} - ${escapeHtml(dateSummary)}</td></tr>${dateRows.map((row) => {
           const rowClass = row.efectivo ? "cash-row" : "";
           const total = Number(row.factura || 0) + Number(row.efectivo || 0);
-          const direction = dueReportDirection(total);
+          const direction = row.buyerReceivable ? { label: "A recibir", className: "receivable" } : dueReportDirection(total);
           const role = dueReportClientRole(row);
           const business = [
             row.concepto || "-",
@@ -9217,7 +9277,9 @@ function printCurrentAccountDueReport(options = {}) {
   if (!popup) return;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(safePdfTitle("Vencimientos", finalPeriodLabel))}</title><style>${dueReportExecutiveStyles()}</style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>Reporte de vencimientos</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div></header>
-  <div class="summary"><div><span>Periodo</span><strong>${escapeHtml(finalPeriodLabel)}</strong></div><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div><div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
+  <div class="summary"><div><span>Periodo</span><strong>${escapeHtml(finalPeriodLabel)}</strong></div><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div>
+    ${filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION" ? `<div><span>A recibir de la consignataria</span><strong class="receivable">${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : ""}
+    ${buyerReceivablesOnly ? "" : `<div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div>`}<div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
   <h2>Agenda resumida</h2>
   <table><thead><tr><th style="width:18%">Cliente</th><th style="width:35%">Negocio</th><th style="width:11%">Facturado</th><th style="width:11%">Efectivo</th><th style="width:12%">Total</th><th style="width:13%">Comprobante</th></tr></thead><tbody>${dueRowsHtml}</tbody></table>
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
