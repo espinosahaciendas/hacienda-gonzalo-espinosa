@@ -8056,6 +8056,13 @@ function openCurrentAccountChequeReplacement(paymentId) {
   const form = $("#cc-cheque-replacement-form");
   form.reset();
   form.dataset.paymentId = paymentId;
+  const counterpart = (state.cuenta?.pagos || []).find((row) => !row.anulado && row.id === `${paymentId}-CP`);
+  const preserve = $("#cc-cheque-preserve-counterpart");
+  preserve.hidden = !counterpart;
+  form.elements.preservarContrapartida.disabled = !counterpart;
+  form.elements.preservarContrapartida.required = Boolean(counterpart);
+  form.elements.preservarContrapartida.value = counterpart?.id || "";
+  if (counterpart) preserve.querySelector("span").textContent = `Conservar sin cambios el cobro ${counterpart.id} de ${counterpart.cliente}.`;
   $("#cc-cheque-replacement-title").textContent = `Rectificar e-cheqs | ${paymentId} | ${payment.cliente}`;
   $("#cc-cheque-replacement-message").textContent = "";
   $("#cc-cheque-replacement-instruments").innerHTML = (payment.instrumentos || []).map((item, index) => canReplaceCurrentAccountCheque(item)
@@ -8132,6 +8139,7 @@ async function saveCurrentAccountChequeReplacement(event) {
   }
   const confirmation = [
     "Se reemplazaran los e-cheqs elegidos y se aplicara la factura.",
+    payload.preservarContrapartida ? `El cobro ${payload.preservarContrapartida} queda sin cambios.` : "",
     refund ? `Devolucion ya entregada: ${moneyValue(refund / 100)}.` : "",
     `Saldo a favor del cliente: ${moneyValue(remaining / 100)}. ¿Confirmar?`
   ].filter(Boolean).join("\n");
@@ -8188,6 +8196,7 @@ function currentAccountPaymentCorrectionHtml(payment) {
   const returned = (correction.instrumentosDevueltos || []).map((item) => `${escapeHtml(item.referencia)}: ${moneyValue(item.importe)}`).join(" / ");
   return `<p><strong>Rectificacion ${escapeHtml(correction.id)} | ${escapeHtml(correction.fecha)}</strong><br>
     Factura ${escapeHtml(correction.factura)} | Recibos vinculados: ${escapeHtml(links)}
+    ${correction.contrapartidaConservada ? `<br>Cobro original del comprador sin cambios: ${escapeHtml(correction.contrapartidaConservada)}` : ""}
     ${returned ? `<br>E-cheqs devueltos: ${returned}` : ""}
     ${correction.importeLiberado ? `<br>Descuento devuelto al saldo del cliente: ${moneyValue(correction.importeLiberado)}` : ""}
     ${correction.importeDevuelto ? `<br>Devolucion ya entregada: ${moneyValue(correction.importeDevuelto)}` : ""}

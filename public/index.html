@@ -3020,6 +3020,9 @@
         <h2 id="cc-cheque-replacement-title">Rectificar e-cheqs</h2>
         <button type="button" class="ghost-button" id="cc-cheque-replacement-close">Cerrar</button>
       </div>
+      <label class="check-field" id="cc-cheque-preserve-counterpart" hidden>
+        <input type="checkbox" name="preservarContrapartida" disabled> <span></span>
+      </label>
       <h3>E-cheqs devueltos</h3>
       <div class="table-wrap compact-table"><table><thead><tr><th>Incluir</th><th>Referencia</th><th>Vencimiento</th><th>Importe</th></tr></thead><tbody id="cc-cheque-replacement-instruments"></tbody></table></div>
       <h3>Comisiones ya descontadas</h3>
@@ -3037,7 +3040,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=rectificacion-devolucion-entregada"></script>
+  <script src="/app.js?v=rectificacion-conserva-cobro-comprador"></script>
   </body>
 </html>
 
