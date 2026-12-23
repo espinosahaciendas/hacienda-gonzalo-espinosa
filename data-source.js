@@ -1308,7 +1308,8 @@ function calculateSaleLine(input, tabRules = []) {
   const cabezas = Number(input.cabezas || 0);
   const kgBruto = Number(input.kgBruto || 0);
   const desbasteVend = Number(input.desbasteVend || 0);
-  const kgNetoVend = input.kgNetoVend !== undefined && input.kgNetoVend !== ""
+  const kgNetoVendManual = input.kgNetoVend != null && String(input.kgNetoVend).trim() !== "";
+  const kgNetoVend = kgNetoVendManual
     ? Number(input.kgNetoVend || 0)
     : roundCommercial(kgBruto * (1 - desbasteVend / 100));
   const tipoPrecioVend = input.tipoPrecioVend || "KG";
@@ -1322,8 +1323,9 @@ function calculateSaleLine(input, tabRules = []) {
 
   const compradorDiferente = Boolean(input.compradorDiferente);
   const desbasteComp = compradorDiferente ? Number(input.desbasteComp || 0) : desbasteVend;
+  const kgCompManual = compradorDiferente && input.kgComp != null && String(input.kgComp).trim() !== "";
   const kgComp = compradorDiferente
-    ? (input.kgComp !== undefined && input.kgComp !== "" ? Number(input.kgComp || 0) : roundCommercial(kgBruto * (1 - desbasteComp / 100)))
+    ? (kgCompManual ? Number(input.kgComp || 0) : roundCommercial(kgBruto * (1 - desbasteComp / 100)))
     : kgNetoVend;
   const tipoPrecioComp = compradorDiferente ? (input.tipoPrecioComp || tipoPrecioVend) : tipoPrecioVend;
   const precioComp = compradorDiferente ? Number(input.precioComp || 0) : precioVend;
@@ -1347,6 +1349,7 @@ function calculateSaleLine(input, tabRules = []) {
     kgBruto,
     desbasteVend,
     kgNetoVend,
+    kgNetoVendManual,
     precioVend,
     precioFinalVend,
     tipoPrecioVend,
@@ -1360,6 +1363,7 @@ function calculateSaleLine(input, tabRules = []) {
     compradorDiferente,
     desbasteComp,
     kgComp,
+    kgCompManual,
     precioComp,
     precioFinalComp,
     tipoPrecioComp,
