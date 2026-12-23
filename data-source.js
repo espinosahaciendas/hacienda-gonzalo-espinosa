@@ -3934,7 +3934,8 @@ class BackupDataSource {
     const record = (payment, detail = {}) => {
       payment.rectificacion = {
         id, fecha: formatDateLocal(date), creadaEn: now, reciboReemplazo: paymentId, factura: number,
-        original: { importe: payment.importe, importeFirmado: payment.importeFirmado, instrumentos: payment.instrumentos, imputaciones: payment.imputaciones },
+        original: { importe: payment.importe, importeFirmado: payment.importeFirmado, instrumentos: payment.instrumentos,
+          imputaciones: actuals.get(payment.id).imputaciones },
         ...detail
       };
     };
