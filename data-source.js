@@ -3865,26 +3865,31 @@ class BackupDataSource {
     const fail = (message) => { throw Object.assign(new Error(message), { statusCode: 409 }); };
     const clientPayment = payments.find((payment) => payment.id === paymentId);
     const client = normalizeKey(clientPayment?.cliente);
-    const checkPayment = (payment) => {
-      if (!client || !payment || payment.anulado || payment.tipo !== "PAGO" || normalizeKey(payment.cliente) !== client
-        || payment.rectificacion || /-CP$/.test(payment.id) || payments.some((row) => !row.anulado
-          && (row.id === `${payment.id}-CP` || row.sourcePaymentId === payment.id))) {
-        fail("Solo se pueden rectificar pagos vigentes del mismo cliente, sin rectificaciones, contrapartidas ni fondos vinculados.");
-      }
+    const checkPayment = (payment, requestedId) => {
+      if (!payment) fail(`No se encontro el recibo ${requestedId}. Actualice la cuenta corriente.`);
+      if (payment.anulado) fail(`El recibo ${payment.id} esta anulado.`);
+      if (payment.tipo !== "PAGO") fail(`El recibo ${payment.id} no es un pago realizado.`);
+      if (!client || normalizeKey(payment.cliente) !== client) fail(`El recibo ${payment.id} no corresponde al mismo cliente.`);
+      if (payment.rectificacion) fail(`El recibo ${payment.id} ya fue rectificado (${payment.rectificacion.id}). Consulte Ver rectificado.`);
+      if (/-CP$/.test(payment.id)) fail(`El recibo ${payment.id} es una contrapartida y no puede rectificarse por separado.`);
+      const counterpart = payments.find((row) => !row.anulado && row.id === `${payment.id}-CP`);
+      if (counterpart) fail(`El recibo ${payment.id} tiene la contrapartida activa ${counterpart.id}. No se rectifico ningun recibo.`);
+      const linked = payments.find((row) => !row.anulado && row.sourcePaymentId === payment.id);
+      if (linked) fail(`El recibo ${payment.id} tiene el movimiento vinculado ${linked.id}. No se rectifico ningun recibo.`);
       const raw = asArray(payment.imputaciones);
       const active = actuals.get(payment.id)?.imputaciones || [];
       if (!raw.length || raw.length !== active.length || raw.some((item, i) =>
         String(item.movementId || item.rowId) !== String(active[i].movementId) || cents(item.importe) !== cents(active[i].importe)
         || !byId.has(active[i].movementId) || normalizeKey(byId.get(active[i].movementId).cliente) !== client)) {
-        fail("Las imputaciones originales no coinciden con las activas. No se hizo ningun cambio.");
+        fail(`En el recibo ${payment.id}, las imputaciones originales no coinciden con las activas. No se hizo ningun cambio.`);
       }
       const net = active.reduce((sum, item) => sum - Math.sign(byId.get(item.movementId).importe) * cents(item.importe), 0);
       if (net !== cents(signedPayment(payment)) || net !== cents(payment.importe) || cents(payment.saldoFavor)) {
-        fail("El pago tiene un saldo adicional o no concilia con sus imputaciones.");
+        fail(`El recibo ${payment.id} tiene un saldo adicional o no concilia con sus imputaciones.`);
       }
       return raw;
     };
-    checkPayment(clientPayment);
+    checkPayment(clientPayment, paymentId);
     const instruments = asArray(clientPayment.instrumentos);
     const requested = asArray(input.instrumentos);
     const chosen = new Set(requested.map((item) => item.index));
@@ -3953,7 +3958,7 @@ class BackupDataSource {
     let refundRemaining = refund;
     for (const [sourceId, ids] of sources) {
       const source = payments.find((payment) => payment.id === sourceId);
-      const raw = checkPayment(source);
+      const raw = checkPayment(source, sourceId);
       const selected = raw.filter((item) => ids.has(String(item.movementId || item.rowId)));
       const releases = selected.reduce((sum, item) => sum + cents(item.importe), 0);
       const dues = raw.filter((item) => byId.get(item.movementId || item.rowId).importe < 0);
