@@ -8079,10 +8079,26 @@ function openCurrentAccountChequeReplacement(paymentId) {
 }
 
 function renderCurrentAccountChequeReplacementTotal() {
-  const sum = (selector) => $all(`#cc-cheque-replacement-form ${selector}:checked`).reduce((total, row) => total + Math.round(Number(row.dataset.importe) * 100), 0) / 100;
+  const sum = (selector) => $all(`#cc-cheque-replacement-form ${selector}:checked`).map((row) => ({ importe: Number(row.dataset.importe) }));
   const cheques = sum("[data-cheque-index]");
   const commissions = sum("[data-commission-receipt]");
-  $("#cc-cheque-replacement-summary").textContent = `E-cheqs: ${moneyValue(cheques)} | Comisiones y saldo a devolver: ${moneyValue(commissions)} | Entrega neta esperada: ${moneyValue(cheques - commissions)}`;
+  const input = $("#cc-cheque-replacement-form").elements.importe.value.trim();
+  const amounts = currentAccountChequeReplacementAmounts(cheques, commissions, parseMoneyInput(input));
+  const { chequeTotal, commissionTotal, net, refund, remaining } = amounts;
+  const parts = [`E-cheqs: ${moneyValue(chequeTotal / 100)}`, `Factura: ${moneyValue(commissionTotal / 100)}`, `Neto del reemplazo: ${moneyValue(net / 100)}`];
+  if (input && net > 0 && refund >= 0 && remaining >= 0) {
+    parts.push(`Devolucion ya entregada: ${moneyValue(refund / 100)}`, `Saldo a favor: ${moneyValue(remaining / 100)}`);
+  }
+  $("#cc-cheque-replacement-summary").textContent = parts.join(" | ");
+}
+
+function currentAccountChequeReplacementAmounts(cheques, commissions, delivered) {
+  const sumCents = (items) => items.reduce((total, row) => total + Math.round(row.importe * 100), 0);
+  const chequeTotal = sumCents(cheques);
+  const commissionTotal = sumCents(commissions);
+  const net = chequeTotal - commissionTotal;
+  const refund = Math.round(delivered * 100) - net;
+  return { chequeTotal, commissionTotal, net, refund, remaining: commissionTotal - refund };
 }
 
 async function saveCurrentAccountChequeReplacement(event) {
@@ -8109,7 +8125,17 @@ async function saveCurrentAccountChequeReplacement(event) {
     message.textContent = "Seleccione los e-cheqs y las comisiones.";
     return;
   }
-  if (!window.confirm("Se reemplazaran los e-cheqs elegidos y la factura se aplicara con ese descuento. Las comisiones retiradas de los recibos anteriores quedaran como saldo a favor del cliente. ¿Confirmar?")) return;
+  const { net, refund, remaining } = currentAccountChequeReplacementAmounts(payload.instrumentos, payload.comisiones, payload.importe);
+  if (net <= 0 || refund < 0 || remaining < 0) {
+    message.textContent = "El importe entregado debe estar entre el neto del reemplazo y el total de e-cheqs devueltos.";
+    return;
+  }
+  const confirmation = [
+    "Se reemplazaran los e-cheqs elegidos y se aplicara la factura.",
+    refund ? `Devolucion ya entregada: ${moneyValue(refund / 100)}.` : "",
+    `Saldo a favor del cliente: ${moneyValue(remaining / 100)}. ¿Confirmar?`
+  ].filter(Boolean).join("\n");
+  if (!window.confirm(confirmation)) return;
   button.disabled = true;
   try {
     const { item } = await fetchJson(`/api/cuenta-corriente/pagos-cobros/${encodeURIComponent(payment.id)}/rectificar-echeqs`, {
@@ -8164,6 +8190,8 @@ function currentAccountPaymentCorrectionHtml(payment) {
     Factura ${escapeHtml(correction.factura)} | Recibos vinculados: ${escapeHtml(links)}
     ${returned ? `<br>E-cheqs devueltos: ${returned}` : ""}
     ${correction.importeLiberado ? `<br>Descuento devuelto al saldo del cliente: ${moneyValue(correction.importeLiberado)}` : ""}
+    ${correction.importeDevuelto ? `<br>Devolucion ya entregada: ${moneyValue(correction.importeDevuelto)}` : ""}
+    ${correction.importeDevuelto && correction.saldoDevolucion != null ? `<br>Saldo a favor al rectificar: ${moneyValue(correction.saldoDevolucion)}` : ""}
   </p>`;
 }
 
@@ -13133,6 +13161,7 @@ async function init() {
   $("#cc-commission-invoice-save")?.addEventListener("click", generateClientCommissionInvoice);
   $("#cc-cheque-replacement-form").addEventListener("submit", saveCurrentAccountChequeReplacement);
   $("#cc-cheque-replacement-form").addEventListener("change", renderCurrentAccountChequeReplacementTotal);
+  $("#cc-cheque-replacement-form").elements.importe.addEventListener("input", renderCurrentAccountChequeReplacementTotal);
   $("#cc-cheque-replacement-close").addEventListener("click", () => $("#cc-cheque-replacement").close());
   $("#cc-commission-credit-body").addEventListener("click", (event) => {
     const button = event.target.closest("[data-commission-credit-invoice]");
