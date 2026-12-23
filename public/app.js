@@ -6406,6 +6406,12 @@ function currentAccountMovementStatusFilterValue(movement, viewMode) {
   return String(movement.estado || "").toUpperCase();
 }
 
+function matchesCurrentAccountMovementStatus(movement, viewMode, filter) {
+  if (filter === "TODOS") return true;
+  const status = currentAccountMovementStatusFilterValue(movement, viewMode);
+  return status === filter || (filter === "PENDIENTE" && status === "PARCIAL");
+}
+
 function currentAccountBalanceMovements(movements, viewMode) {
   if (viewMode === "CONSIGNATARIA") {
     return (movements || [])
@@ -6765,7 +6771,7 @@ function renderCuentaCorriente() {
         ? matchesCurrentAccountCommissionistSearch(movement, words, exactCommissionist)
         : matchesCurrentAccountClientSearch(movement, words, exactClient);
     if (!matchesEntity) return false;
-    if (statusFilter !== "TODOS" && currentAccountMovementStatusFilterValue(movement, viewMode) !== statusFilter) return false;
+    if (!matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter)) return false;
     if (conceptFilter === "COMISION") {
       const commissionistSource = viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
       if (!isCommissionPendingMovement(movement, viewMode) || (String(movement.estado || "").toUpperCase() === "IMPUTADO" && !commissionistSource)) return false;
@@ -6778,7 +6784,7 @@ function renderCuentaCorriente() {
     return matchesCurrentAccountDueFilter(movement, dueFilter);
   });
   const balanceMovements = currentAccountBalanceMovements(movements, viewMode);
-  const balance = viewMode === "CONSIGNATARIA" || viewMode === "COMISIONISTA"
+  const balance = statusFilter === "PENDIENTE" || viewMode === "CONSIGNATARIA" || viewMode === "COMISIONISTA"
     ? balanceMovements.reduce((sum, movement) => sum + pendingSignedAmount(movement), 0)
     : balanceMovements.reduce((sum, movement) => sum + Number(movement.importe || 0), 0);
   const selectedClient = words.length ? $("#cc-client-search").value.trim() : (viewMode === "CONSIGNATARIA" ? "Todas las consignatarias" : viewMode === "COMISIONISTA" ? "Todos los comisionistas" : "Todos");
@@ -8187,7 +8193,7 @@ function matchesCurrentAccountReportFilters(movement, filters, includeDueFilter 
     && matchesCurrentAccountKeyword(movement, filters.keywordWords || [])
     && (!filters.associatedAccount || normalizeSearch(movement.cuentaAsociada || "").includes(filters.associatedAccount))
     && (!filters.originType || normalizeSearch(movement.tipoOrigen || "").includes(filters.originType))
-    && (!includeStatusFilter || filters.statusFilter === "TODOS" || currentAccountMovementStatusFilterValue(movement, filters.viewMode) === filters.statusFilter)
+    && (!includeStatusFilter || matchesCurrentAccountMovementStatus(movement, filters.viewMode, filters.statusFilter))
     && matchesCurrentAccountDateRange(movement, filters.dateFrom, filters.dateTo)
     && (!includeDueFilter || matchesCurrentAccountDueFilter(movement, filters.dueFilter));
 }
