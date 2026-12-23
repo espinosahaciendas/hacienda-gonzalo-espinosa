@@ -6851,7 +6851,7 @@ function renderCuentaCorriente() {
           ? (state.cuenta.pagos || []).find((item) => item.id === movement.paymentId)
           : null;
         const baseActions = movement.paymentId
-          ? `<button type="button" class="small-button" data-cc-payment-receipt="${escapeHtml(movement.paymentId)}">Ver comprobante</button> <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${payment?.rectificacion ? ' <span class="subtle">Rectificado</span>' : movement.estado === "ANULADO" ? "" : ` ${payment?.tipo === "PAGO" && payment.instrumentos?.some(canReplaceCurrentAccountCheque) ? `<button type="button" class="small-button" data-cc-replace-cheques="${escapeHtml(movement.paymentId)}">Rectificar e-cheqs</button> ` : ""}<button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
+          ? `${currentAccountReceiptViewButtons(payment || { id: movement.paymentId })} <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${payment?.rectificacion || movement.estado === "ANULADO" ? "" : ` ${payment?.tipo === "PAGO" && payment.instrumentos?.some(canReplaceCurrentAccountCheque) ? `<button type="button" class="small-button" data-cc-replace-cheques="${escapeHtml(movement.paymentId)}">Rectificar e-cheqs</button> ` : ""}<button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
           : movement.operacion
             ? `<button type="button" class="small-button" data-cc-operation-report="${escapeHtml(movement.operacion)}">Ver comprobante</button>`
             : externalMovementActions(movement);
@@ -8126,6 +8126,35 @@ async function saveCurrentAccountChequeReplacement(event) {
   }
 }
 
+function currentAccountReceiptViewButtons(payment) {
+  const id = escapeHtml(payment.id);
+  const corrected = Boolean(payment.rectificacion?.original);
+  return `<button type="button" class="small-button" data-cc-payment-receipt="${id}">${corrected ? "Ver rectificado" : "Ver comprobante"}</button>`
+    + (corrected ? ` <button type="button" class="small-button" data-cc-payment-receipt="${id}" data-cc-receipt-original>Ver original</button>` : "");
+}
+
+function originalCurrentAccountReceipt(payment, movements) {
+  const original = payment.rectificacion?.original;
+  if (!original) return null;
+  const byId = new Map(movements.map((movement) => [String(movement.id), movement]));
+  return {
+    ...payment,
+    ...original,
+    imputaciones: (original.imputaciones || []).map((item) => {
+      const movementId = item.movementId || item.rowId;
+      const movement = byId.get(String(movementId));
+      return {
+        ...item, movementId,
+        comprobante: item.comprobante ?? movement?.comprobante,
+        concepto: item.concepto ?? movement?.concepto,
+        vencimiento: item.vencimiento ?? movement?.vencimiento,
+        importeOriginal: item.importeOriginal ?? (movement ? Math.abs(movement.importe) : undefined),
+        importeOriginalFirmado: item.importeOriginalFirmado ?? movement?.importe
+      };
+    })
+  };
+}
+
 function currentAccountPaymentCorrectionHtml(payment) {
   const correction = payment.rectificacion;
   if (!correction) return "";
@@ -8138,7 +8167,11 @@ function currentAccountPaymentCorrectionHtml(payment) {
   </p>`;
 }
 
-function printCurrentAccountReceipt(payment, autoPrint = false) {
+function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = false) {
+  if (showOriginal) {
+    payment = originalCurrentAccountReceipt(payment, state.cuenta?.movimientos || []);
+    if (!payment) return;
+  }
   const popup = window.open("", "_blank", "width=900,height=800");
   if (!popup) return;
   const isCompensation = payment.tipo === "COMPENSACION";
@@ -8162,7 +8195,8 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
   const balanceCredit = Math.abs(Number(payment.saldoFavor || 0));
   const compensation = compensationSummary(payment);
   const receiptKind = isFund ? "Fondos disponibles" : payment.tipo === "COMPENSACION" ? "Compensacion" : payment.tipo === "PAGO" ? "Pago" : "Cobro";
-  const receiptTitle = safePdfTitle(payment.id, receiptKind, payment.cliente, payment.fecha);
+  const receiptVersion = showOriginal ? "Original" : payment.rectificacion ? "Rectificado" : "";
+  const receiptTitle = safePdfTitle(payment.id, [receiptKind, receiptVersion].filter(Boolean).join(" "), payment.cliente, payment.fecha);
   const imputationOriginalAmount = (item) => {
     const original = Number(item.importeOriginal ?? 0);
     if (original) return Math.abs(original);
@@ -8211,9 +8245,9 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
     .filter(Boolean)
     .join("");
   const imputationRows = (rows, emptyText) => rows.length
-    ? rows.map((item) => `<tr><td>${escapeHtml(item.vencimiento || "-")}</td><td>${escapeHtml(item.comprobante || "-")}</td><td>${escapeHtml(item.concepto || item.movementId)}</td><td class="amount">${moneyValue(imputationOriginalAmount(item))}</td><td class="amount">${moneyValue(item.importe)}</td><td class="amount">${moneyValue(item.saldoPendiente)}</td></tr>`).join("")
+    ? rows.map((item) => `<tr><td>${escapeHtml(item.vencimiento || "-")}</td><td>${escapeHtml(item.comprobante || "-")}</td><td>${escapeHtml(item.concepto || item.movementId)}</td><td class="amount">${moneyValue(imputationOriginalAmount(item))}</td><td class="amount">${moneyValue(item.importe)}</td><td class="amount">${showOriginal && item.saldoPendiente == null ? "-" : moneyValue(item.saldoPendiente)}</td></tr>`).join("")
     : `<tr><td colspan="6">${emptyText}</td></tr>`;
-  const paidDeliveryHistory = deliveryHistoryRows(paidImputations);
+  const paidDeliveryHistory = showOriginal ? "" : deliveryHistoryRows(paidImputations);
   const hasDollarInstrument = instruments.some((item) => Number(item.dolarCantidad || 0) || Number(item.dolarCotizacion || 0) || isDollarInstrumentMethod(item.medio));
   const instrumentHeader = hasDollarInstrument
     ? `<tr><th>Medio</th><th>Aplicacion</th><th>Fecha</th><th>Referencia</th><th>Dolares</th><th>Cotizacion</th><th>Importe</th></tr>`
@@ -8226,7 +8260,9 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
   </style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${isFund ? "Comprobante de fondos disponibles del cliente" : payment.tipo === "COMPENSACION" ? "Comprobante de aplicacion de saldo disponible" : payment.tipo === "PAGO" ? "Comprobante de pago" : "Comprobante de cobro"}</h1><p><strong>${escapeHtml(payment.id)}</strong></p><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p></div></header>
   ${payment.anulado ? `<p><strong>COMPROBANTE ANULADO</strong></p>` : ""}
+  ${showOriginal ? `<p><strong>VERSION ORIGINAL, ANTERIOR A LA RECTIFICACION</strong> | ${escapeHtml(payment.rectificacion.id)}</p>` : receiptVersion ? '<p><strong>VERSION RECTIFICADA</strong></p>' : ""}
   <p><strong>Cliente:</strong> ${escapeHtml(payment.cliente)}</p><p><strong>Fecha:</strong> ${escapeHtml(payment.fecha)}</p><p><strong>Importe:</strong> ${moneyValue(payment.importe)}</p><p><strong>${payment.tipo === "COMPENSACION" ? "Medio utilizado" : isFund ? "Origen / referencia" : "Referencia"}:</strong> ${escapeHtml(payment.tipo === "COMPENSACION" ? `${payment.medio || "-"}${payment.referencia ? ` - ${payment.referencia}` : ""}` : payment.referencia || "-")}</p>
+  ${showOriginal ? "" : currentAccountPaymentCorrectionHtml(payment)}
   ${payment.cuentaAsociada || payment.tipoOrigen ? `<p><strong>Cuenta asociada:</strong> ${escapeHtml(payment.cuentaAsociada || "-")} &nbsp; <strong>Tipo de origen:</strong> ${escapeHtml(payment.tipoOrigen || "-")}</p>` : ""}
   <div class="summary">
     <div><span>${isFund ? "Fondos recibidos directamente" : payment.tipo === "COMPENSACION" ? "Saldo disponible aplicado" : payment.tipo === "PAGO" && instrumentExpenseTotal ? "Total instrumentos emitidos" : payment.tipo === "PAGO" ? "Importe pagado" : "Importe cobrado"}</span><strong>${moneyValue(instrumentTotal || payment.importe)}</strong></div>
@@ -8240,7 +8276,6 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
   <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes pagados / vencimientos cancelados" : "Importes cobrados / vencimientos cancelados"}</h2>
   <table><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe aplicado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(paidImputations, "Sin vencimientos liquidados en este comprobante.")}</tbody></table>
   ${paidDeliveryHistory ? `<h2>Entregas realizadas a cuenta</h2><table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Importe</th><th>Estado</th></tr></thead><tbody>${paidDeliveryHistory}</tbody></table>` : ""}
-  ${currentAccountPaymentCorrectionHtml(payment)}
   <h2>Descuentos aplicados</h2>
   <table class="discount"><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe descontado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(discountImputations, "Sin descuentos aplicados.")}<tr class="discount-total"><td colspan="4">Total descuentos / comisiones</td><td class="amount">${moneyValue(discountTotal)}</td><td></td></tr><tr class="net-total"><td colspan="4">${instrumentExpenseTotal ? "Total instrumentos emitidos" : "Neto del comprobante"}</td><td class="amount">${moneyValue(instrumentTotal || payment.importe)}</td><td></td></tr></tbody></table>
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
@@ -8455,7 +8490,7 @@ function currentAccountBusinessReceiptHtml(receipt, printable) {
     <div class="panel-head"><div><strong>${title} ${escapeHtml(payment.id)} | ${escapeHtml(payment.fecha || "-")}</strong>
       <div class="subtle">${escapeHtml(reference)}</div></div>
       <strong>Aplicado a esta operacion: ${moneyValue(receipt.amount / 100)}</strong>
-      ${printable ? "" : `<button type="button" class="small-button" data-cc-business-receipt="${escapeHtml(payment.id)}">Ver comprobante</button>`}
+      ${printable ? "" : `<div>${currentAccountReceiptViewButtons(payment)}</div>`}
     </div>
     <p class="subtle">Vencimientos: ${allocations}</p>
     ${instruments.length ? `<div class="table-wrap compact-table"><table>
@@ -13117,10 +13152,10 @@ async function init() {
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
   $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
   $("#cc-operation-list").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-cc-business-receipt]");
+    const button = event.target.closest("[data-cc-payment-receipt]");
     if (!button) return;
-    const payment = (state.cuenta?.pagos || []).find((item) => String(item.id) === button.dataset.ccBusinessReceipt);
-    if (payment) printCurrentAccountReceipt(payment);
+    const payment = (state.cuenta?.pagos || []).find((item) => String(item.id) === button.dataset.ccPaymentReceipt);
+    if (payment) printCurrentAccountReceipt(payment, false, button.hasAttribute("data-cc-receipt-original"));
   });
   $("#cc-print-due-report").addEventListener("click", printCurrentAccountDueReport);
   $("#cc-export-calendar").addEventListener("click", exportCurrentAccountCalendar);
@@ -13639,7 +13674,7 @@ async function init() {
     const receiptButton = event.target.closest("[data-cc-payment-receipt]");
     if (receiptButton) {
       const payment = (state.cuenta.pagos || []).find((item) => item.id === receiptButton.dataset.ccPaymentReceipt);
-      if (payment) printCurrentAccountReceipt(payment);
+      if (payment) printCurrentAccountReceipt(payment, false, receiptButton.hasAttribute("data-cc-receipt-original"));
       return;
     }
     const printPaymentButton = event.target.closest("[data-cc-payment-print]");
