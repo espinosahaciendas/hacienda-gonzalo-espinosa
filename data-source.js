@@ -998,7 +998,7 @@ function buildAccountData(data) {
   asArray(data.currentAccountPayments).forEach((payment) => {
     if (payment.anulado) return;
     asArray(payment.imputaciones).forEach((item) => {
-      const match = String(item.movementId || item.rowId || "").match(/^(20\d{2}-\d{4})-/);
+      const match = String(item.movementId || item.rowId || "").match(/^(20\d{2}-\d{4,})-/);
       if (match) operationIdsWithPayment.add(match[1]);
     });
   });
@@ -1054,7 +1054,7 @@ function buildAccountData(data) {
     const parts = id.split("|");
     const prefix = parts[0];
     if (prefix.startsWith("EXT-") && movements.some((row) => String(row.id) === prefix)) return prefix;
-    if (!/^20\d{2}-\d{4}$/.test(prefix) || parts.length < 7) return id;
+    if (!/^20\d{2}-\d{4,}$/.test(prefix) || parts.length < 7) return id;
     const client = normalizeKey(parts[2]);
     const dueDate = formatDateLocal(parseDateLoose(parts[5]));
     const amount = Math.abs(Number(parts[6] || 0)) / 100;
@@ -1090,7 +1090,7 @@ function buildAccountData(data) {
       });
       return;
     }
-    const operationMatch = String(payment.observacion || "").match(/\b20\d{2}-\d{4}\b/);
+    const operationMatch = String(payment.observacion || "").match(/\b20\d{2}-\d{4,}\b/);
     if (!operationMatch) return;
     let remaining = Math.abs(signedPayment(payment));
     movements
@@ -1274,14 +1274,18 @@ function roundCommercial(value) {
   return -Math.floor(Math.abs(number) + 0.5);
 }
 
+function formatOperationCode(number, date = new Date()) {
+  const year = new Intl.DateTimeFormat("en", { timeZone: "America/Argentina/Buenos_Aires", year: "numeric" }).format(date);
+  return `${year}-${String(number).padStart(4, "0")}`;
+}
+
 function getNextOperationCode(operations) {
-  const year = "2026";
   const maxNumber = asArray(operations).reduce((max, operation) => {
-    const match = String(operation.id || "").match(/^2026-(\d+)$/);
+    const match = String(operation.id || "").match(/^20\d{2}-(\d+)$/);
     if (!match) return max;
     return Math.max(max, Number(match[1] || 0));
   }, 0);
-  return `${year}-${String(maxNumber + 1).padStart(4, "0")}`;
+  return formatOperationCode(maxNumber + 1);
 }
 
 function findTabRule(tabRules, code) {
@@ -4487,12 +4491,15 @@ class PostgresDataSource {
       error.statusCode = 400;
       throw error;
     }
-    const next = await this.query(
-      `SELECT COALESCE(MAX((regexp_match(codigo, '^2026-(\\d+)$'))[1]::int), 0) + 1 AS numero
-       FROM operaciones
-       WHERE codigo ~ '^2026-\\d+$'`
-    );
-    const codigo = input.id || `2026-${String(Number(next.rows[0].numero || 1)).padStart(4, "0")}`;
+    let codigo = input.id;
+    if (!codigo) {
+      const next = await this.query(
+        `SELECT COALESCE(MAX((regexp_match(codigo, '^20[0-9]{2}-([0-9]+)$'))[1]::bigint), 0) + 1 AS numero
+         FROM operaciones
+         WHERE codigo ~ '^20[0-9]{2}-[0-9]+$'`
+      );
+      codigo = formatOperationCode(Number(next.rows[0].numero || 1));
+    }
     const result = await this.query(
       `INSERT INTO operaciones
         (codigo, fecha_operacion, tipo, destino, estado, vendedor_id, comprador_id, consignataria_id,
