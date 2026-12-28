@@ -2213,6 +2213,7 @@
               </select>
             </label>
             <button type="button" class="ghost-button" id="cc-print-report">Generar reporte / PDF</button>
+            <button type="button" class="ghost-button" id="cc-download-excel">Descargar Excel</button>
           </div>
           <div class="form-grid cc-filters">
             <label>Ver por<select id="cc-view-mode"><option value="CLIENTE">Cliente</option><option value="CONSIGNATARIA">Consignataria</option><option value="COMISIONISTA">Comisionista</option></select></label>
@@ -2506,7 +2507,10 @@
               <h2 id="cc-due-title">Vencimientos pendientes</h2>
               <p class="subtle" id="cc-due-subtitle">Ordenados por fecha de vencimiento.</p>
             </div>
-            <button type="button" class="ghost-button" id="cc-print-due-report">Reporte vencimientos</button>
+            <div class="form-actions">
+              <button type="button" class="ghost-button" id="cc-print-due-report">Reporte vencimientos</button>
+              <button type="button" class="ghost-button" id="cc-download-due-excel">Descargar Excel</button>
+            </div>
           </div>
           <div class="form-grid cc-filters">
             <label>Vencimientos desde<input id="cc-due-date-from" type="date"></label>
@@ -3052,7 +3056,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=totales-vencimientos-filtrados"></script>
+  <script src="/app.js?v=excel-cuenta-y-vencimientos"></script>
   </body>
 </html>
 

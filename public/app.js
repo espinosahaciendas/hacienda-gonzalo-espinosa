@@ -6958,6 +6958,11 @@ function renderCuentaCorriente() {
     return matchesCurrentAccountDuePeriod(movement, duePanelRange, dueStatus);
   });
   const shownDue = due.slice(0, 80);
+  state.currentAccountExport = {
+    movements, due, allMovements, viewMode, operationsLayout, words, selectedClient, balance, conceptFilter, dueStatus,
+    operationRange: { from: dateFrom, to: dateTo },
+    dueRange: duePanelRange
+  };
   renderCurrentAccountDueSummary(due, shownDue.length, selectedClient, duePanelRange);
   $("#cc-due-body").innerHTML = shownDue.length
     ? shownDue.map((movement) => {
@@ -8027,8 +8032,7 @@ function compensationSummaryTableRow(payment, colspan) {
   return box ? `<tr class="cc-compensation-detail"><td colspan="${colspan}">${box}</td></tr>` : "";
 }
 
-function currentAccountMovementAmountForDisplay(movement, payment) {
-  const viewMode = $("#cc-view-mode")?.value || "CLIENTE";
+function currentAccountMovementAmountForDisplay(movement, payment, viewMode = $("#cc-view-mode")?.value || "CLIENTE") {
   if (viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement)) {
     const commission = Math.abs(Number(movement.importeComision || 0));
     return {
@@ -9129,6 +9133,134 @@ function getDashboardDueReportRange() {
 function currentAccountDuePanelRangeLabel(range) {
   if (!range.from && !range.to) return "";
   return `${range.from ? formatDisplayDate(range.from) : "inicio"} a ${range.to ? formatDisplayDate(range.to) : "fin"}`;
+}
+
+let currentAccountExcelLibrary;
+function loadCurrentAccountExcel() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  if (!currentAccountExcelLibrary) {
+    currentAccountExcelLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/vendor/exceljs-4.4.0.min.js";
+      script.onload = () => window.ExcelJS ? resolve(window.ExcelJS) : reject(new Error("No se pudo iniciar Excel."));
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("No se pudo cargar el exportador de Excel."));
+      };
+      document.head.append(script);
+    }).catch((error) => {
+      currentAccountExcelLibrary = undefined;
+      throw error;
+    });
+  }
+  return currentAccountExcelLibrary;
+}
+
+function currentAccountExcelDate(value) {
+  const date = parseDisplayDate(value);
+  return date ? new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) : null;
+}
+
+function buildCurrentAccountExcel(ExcelJS, selection, type) {
+  const workbook = new ExcelJS.Workbook();
+  const moneyFormat = '#,##0.00;[Red]-#,##0.00';
+  const due = type === "VENCIMIENTOS";
+  const groups = !due && selection.operationsLayout
+    ? currentAccountBusinessGroups(selection.movements, selection.allMovements, state.cuenta.pagos || [], selection.words)
+    : null;
+  const summary = workbook.addWorksheet("Resumen");
+  const detail = workbook.addWorksheet(due ? "Vencimientos" : groups ? "Operaciones" : "Estado por cliente", {
+    views: [{ state: "frozen", ySplit: 1 }]
+  });
+  const styleHeader = (row) => {
+    row.font = { bold: true, color: { argb: "FFFFFFFF" } };
+    row.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF173632" } };
+  };
+  const writeDetail = (columns, rows) => {
+    detail.columns = columns.map(([header, width, format]) => ({ header, width, ...(format ? { style: { numFmt: format } } : {}) }));
+    for (const row of rows) detail.addRow(row);
+    detail.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    styleHeader(detail.getRow(1));
+  };
+  const dateFormat = "dd/mm/yyyy";
+  const rows = due ? selection.due : selection.movements;
+  const amount = (row) => currentAccountMovementAmountForDisplay(row, null, selection.viewMode).value;
+  summary.columns = [{ width: 35 }, { width: 44 }, { width: 22 }];
+  summary.addRow([due ? "Vencimientos pendientes" : groups ? "Estado por operacion" : "Estado por cliente"]);
+  styleHeader(summary.getRow(1));
+  summary.addRow(["Cliente / filtro", selection.selectedClient]);
+  summary.addRow([due ? "Rango de vencimiento" : "Rango de operacion",
+    currentAccountDuePanelRangeLabel(due ? selection.dueRange : selection.operationRange) || "Sin limite de fechas"]);
+  if (selection.conceptFilter === "EFECTIVO") summary.addRow(["Concepto", "Solo efectivo"]);
+  if (selection.conceptFilter === "COBRO_CONSIGNATARIA") summary.addRow(["Concepto", "A recibir de la consignataria"]);
+  summary.addRow([groups ? "Operaciones" : "Movimientos", groups ? groups.length : rows.length]);
+  summary.addRow([]);
+  if (due) {
+    const { overdue, upcoming } = currentAccountDueTotals(rows, undefined, amount);
+    styleHeader(summary.addRow(["Vencimiento", "A cobrar ($)", "A pagar ($)"]));
+    for (const [label, collect, pay] of [
+      ["Vencidos", overdue.collect, overdue.pay], ["Hoy y por vencer", upcoming.collect, upcoming.pay],
+      ["Total", overdue.collect + upcoming.collect, overdue.pay + upcoming.pay]
+    ]) {
+      const row = summary.addRow([label, collect / 100, pay / 100]);
+      row.getCell(2).numFmt = row.getCell(3).numFmt = moneyFormat;
+      if (label === "Total") row.font = { bold: true };
+    }
+    const sorted = [...rows].sort((a, b) => (currentAccountExcelDate(a.vencimiento)?.getTime() || 0) - (currentAccountExcelDate(b.vencimiento)?.getTime() || 0));
+    writeDetail([["Vencimiento", 15, dateFormat], ["Estado", 19], ["Cliente", 32], ["Concepto", 72], ["Comprobante", 36],
+      ["Operacion", 15], ["Animales", 11], ["A cobrar ($)", 20, moneyFormat], ["A pagar ($)", 20, moneyFormat]], sorted.map((row) => {
+      const value = amount(row);
+      return [currentAccountExcelDate(row.vencimiento), currentAccountDueIsOverdue(row.vencimiento) ? "Vencido" : "Hoy o por vencer",
+        row.cliente || "", currentAccountConceptText(row, selection.viewMode), row.comprobante || "", row.operacion || "",
+        currentAccountOperationHeads(row) || null, value > 0 ? value : null, value < 0 ? -value : null];
+    }));
+  } else if (groups) {
+    const pending = groups.reduce((sum, group) => sum + group.pending, 0) / 100;
+    summary.addRow(["Total pendiente ($)", pending]).getCell(2).numFmt = moneyFormat;
+    writeDetail([["Fecha", 15, dateFormat], ["Operacion", 15], ["Tipo", 12], ["Cliente", 30], ["Contraparte", 30], ["Animales", 11],
+      ["Importe original ($)", 21, moneyFormat], ["Aplicado ($)", 20, moneyFormat], ["Pendiente ($)", 20, moneyFormat]],
+    groups.map((group) => [currentAccountExcelDate(group.fecha), group.id, group.type, group.cliente, group.counterpart || "",
+      group.heads || null, group.original / 100, group.applied / 100, group.pending / 100]));
+  } else {
+    if (selection.conceptFilter !== "COBRO_CONSIGNATARIA") {
+      const label = selection.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes ($)" : "Saldo del filtro ($)";
+      summary.addRow([label, selection.balance]).getCell(2).numFmt = moneyFormat;
+    }
+    if (selection.viewMode === "CONSIGNATARIA" && selection.conceptFilter !== "COMISION") {
+      summary.addRow(["A recibir de la consignataria ($)", consigneeBuyerReceivableTotal(rows)]).getCell(2).numFmt = moneyFormat;
+    }
+    writeDetail([["Fecha", 15, dateFormat], ["Vencimiento", 15, dateFormat], ["Cliente", 32], ["Concepto", 72], ["Comprobante", 36],
+      ["Operacion", 15], ["Animales", 11], ["Importe original ($)", 21, moneyFormat], ["Imputado ($)", 20, moneyFormat],
+      ["Pendiente ($)", 20, moneyFormat], ["Estado", 22]], rows.map((row) => [
+      currentAccountExcelDate(row.fecha), currentAccountExcelDate(row.vencimiento), row.cliente || "",
+      currentAccountConceptText(row, selection.viewMode), row.comprobante || "", row.operacion || "", currentAccountOperationHeads(row) || null,
+      Number(row.importe || 0), row.paymentId ? null : Math.sign(row.importe) * Number(row.importeImputado || 0),
+      row.paymentId ? null : amount(row), currentAccountMovementStatusForDisplay(row, selection.viewMode)
+    ]));
+  }
+  return workbook;
+}
+
+async function downloadCurrentAccountExcel(event, type) {
+  const button = event.currentTarget;
+  const selection = state.currentAccountExport;
+  if (!selection || button.disabled) return;
+  if (type !== "VENCIMIENTOS" && selection.operationsLayout && !selection.words.length) {
+    window.alert("Seleccione un cliente para descargar el estado por operacion.");
+    return;
+  }
+  button.disabled = true;
+  try {
+    const ExcelJS = await loadCurrentAccountExcel();
+    const buffer = await buildCurrentAccountExcel(ExcelJS, selection, type).xlsx.writeBuffer();
+    const title = type === "VENCIMIENTOS" ? "Vencimientos" : "Cuenta_corriente";
+    downloadTextFile(`${safePdfTitle(title, selection.selectedClient, dateToInputValue(new Date()))}.xlsx`, buffer,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  } catch (error) {
+    window.alert(`No se pudo descargar el Excel: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function dueReportRangeLabel(range) {
@@ -13381,6 +13513,8 @@ async function init() {
   });
   $("#cc-refresh-account").addEventListener("click", refreshCurrentAccountView);
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
+  $("#cc-download-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "ESTADO"));
+  $("#cc-download-due-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "VENCIMIENTOS"));
   $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
   $("#cc-operation-list").addEventListener("click", (event) => {
     const button = event.target.closest("[data-cc-payment-receipt]");
