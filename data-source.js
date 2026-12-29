@@ -334,6 +334,24 @@ function signedPayment(item) {
   return type === "PAGO" ? amount : -amount;
 }
 
+function advanceUsageByReceipt(payments) {
+  const usage = new Map();
+  for (const payment of payments) {
+    if (payment.anulado || payment.tipo !== "COBRO") continue;
+    for (const item of asArray(payment.aplicacionesSaldoFavor)) {
+      const id = item.reciboOrigen;
+      if (!usage.has(id)) usage.set(id, []);
+      usage.get(id).push({ recibo: payment.id, fecha: payment.fecha, importe: item.importe });
+    }
+  }
+  return usage;
+}
+
+function receiptAdvanceInCents(payment, usage) {
+  const used = (usage.get(payment.id) || []).reduce((sum, item) => sum + Math.round(parseMoney(item.importe) * 100), 0);
+  return Math.max(0, Math.round(parseMoney(payment.saldoFavor) * 100) - used);
+}
+
 function externalMovementBaseId(id) {
   return normalizeText(id).replace(/-(NETO(?:-\d+)?|IVA|VTO-\d+)$/i, "");
 }
@@ -624,7 +642,8 @@ function allocatePaymentImputations(items, budget) {
 
 function normalizeCompensationImputations(payment, movements, resolveMovementId = (id) => id) {
   const partialRefund = payment?.rectificacion?.reciboReemplazo === payment?.id && payment?.rectificacion?.importeDevuelto > 0;
-  const minimum = String(payment?.compensationOriginId || "").startsWith("FONDO:") || partialRefund ? 0 : 0.01;
+  const minimum = String(payment?.compensationOriginId || "").startsWith("FONDO:") || partialRefund
+    || asArray(payment?.aplicacionesSaldoFavor).length ? 0 : 0.01;
   const items = asArray(payment?.imputaciones)
     .map((item) => {
       const movement = movementForPaymentImputation(item, movements, resolveMovementId);
@@ -1204,8 +1223,14 @@ function buildAccountData(data) {
     if (imputed >= Math.abs(movement.importe) - 0.01) movement.estado = "IMPUTADO";
     else if (imputed > 0.01) movement.estado = "PARCIAL";
   });
+  const advanceUsage = advanceUsageByReceipt(payments);
   payments.forEach((item) => {
     if (normalizeKey(item.tipo) === "FONDO") return;
+    const collectedAdvance = item.tipo === "COBRO" && parseMoney(item.saldoFavor) > 0 && !item.anulado;
+    const advanceAvailable = collectedAdvance ? receiptAdvanceInCents(item, advanceUsage) : 0;
+    const advanceLabel = collectedAdvance
+      ? advanceAvailable ? ` | Saldo a favor disponible: ${formatMoney(advanceAvailable / 100)}` : " | Saldo a favor aplicado"
+      : item.tipo === "PAGO" && Number(item.saldoFavor || 0) > 0.01 ? ` | Adelanto a recuperar: ${formatMoney(item.saldoFavor)}` : "";
     pushMovement(movements, {
       id: item.id,
       cliente: item.cliente,
@@ -1214,7 +1239,7 @@ function buildAccountData(data) {
       origen: item.tipo || "PAGO/COBRO",
       concepto: item.tipo === "COMPENSACION"
         ? "COMPENSACION / aplicacion de saldo cobrado por fuera"
-        : `${`${item.tipo || "Movimiento"} - ${item.medio || ""}`.trim()}${Number(item.saldoFavor || 0) > 0.01 ? ` | ${normalizeKey(item.tipo) === "PAGO" ? "Adelanto a recuperar" : "Saldo a favor / anticipo"}: ${formatMoney(item.saldoFavor)}` : ""}`,
+        : `${`${item.tipo || "Movimiento"} - ${item.medio || ""}`.trim()}${advanceLabel}`,
       comprobante: item.referencia,
       paymentId: item.id,
       cuentaAsociada: item.cuentaAsociada,
@@ -1250,6 +1275,10 @@ function buildAccountData(data) {
 
   const pagos = payments.map((payment) => ({
     ...payment,
+    ...(payment.tipo === "COBRO" && parseMoney(payment.saldoFavor) > 0 ? {
+      saldoFavorDisponible: payment.anulado ? 0 : receiptAdvanceInCents(payment, advanceUsage) / 100,
+      usosSaldoFavor: advanceUsage.get(payment.id) || []
+    } : {}),
     imputaciones: asArray(paymentAllocations.get(payment.id)).map((item) => {
       const movement = movements.find((row) => String(row.id) === item.movementId);
       return {
@@ -3705,6 +3734,9 @@ class BackupDataSource {
     const payments = asArray(data.currentAccountPayments);
     const sourcePaymentId = normalizeText(input.sourcePaymentId);
     const sourceInstrumentId = normalizeText(input.sourceInstrumentId);
+    const aplicacionesSaldoFavor = asArray(input.aplicacionesSaldoFavor).map((item) => ({
+      reciboOrigen: normalizeText(item.reciboOrigen), importe: Math.round(parseMoney(item.importe) * 100) / 100
+    }));
     let imputacionesInput = asArray(input.imputaciones)
       .map((item) => ({ movementId: normalizeText(item.movementId || item.rowId), importe: Math.abs(parseMoney(item.importe)) }))
       .filter((item) => item.movementId);
@@ -3712,6 +3744,51 @@ class BackupDataSource {
       const error = new Error("Falta seleccionar cliente o cargar un importe mayor a cero.");
       error.statusCode = 400;
       throw error;
+    }
+    if (aplicacionesSaldoFavor.length) {
+      const cents = (value) => Math.round(parseMoney(value) * 100);
+      const conflict = (message) => { throw Object.assign(new Error(message), { statusCode: 409 }); };
+      const collectionDate = parseDateLoose(input.fecha);
+      if (tipo !== "COBRO" || input.contrapartida || cents(input.saldoFavor) || input.importeFirmado != null || !collectionDate || cents(importe) <= 0) {
+        conflict("Aplique el saldo en un cobro con dinero nuevo, fecha y sin imputacion doble.");
+      }
+      const instruments = asArray(input.instrumentos);
+      if (instruments.length && instruments.reduce((sum, row) => sum + cents(row.importe), 0) !== cents(importe)) {
+        conflict("Los instrumentos deben sumar solo el dinero nuevo recibido.");
+      }
+      const usage = advanceUsageByReceipt(payments);
+      const origins = new Set();
+      let credit = 0;
+      for (const item of aplicacionesSaldoFavor) {
+        const source = payments.find((row) => row.id === item.reciboOrigen && row.tipo === "COBRO" && !row.anulado);
+        const sourceDate = parseDateLoose(source?.fecha);
+        if (!source || normalizeKey(source.cliente) !== normalizeKey(cliente) || !sourceDate || sourceDate > collectionDate
+          || origins.has(source.id) || cents(item.importe) <= 0 || cents(item.importe) > receiptAdvanceInCents(source, usage)
+          || payments.some((row) => !row.anulado && row.tipo === "FONDO" && row.sourcePaymentId === source.id)) {
+          conflict("El saldo a favor seleccionado no esta disponible para este cobro. Actualice la cuenta corriente.");
+        }
+        if ((source.cuentaAsociada && normalizeKey(source.cuentaAsociada) !== normalizeKey(input.cuentaAsociada))
+          || (source.tipoOrigen && normalizeKey(source.tipoOrigen) !== normalizeKey(input.tipoOrigen))) {
+          conflict("El saldo a favor pertenece a una cuenta asociada u origen distinto.");
+        }
+        origins.add(source.id);
+        credit += cents(item.importe);
+      }
+      const rows = new Map(buildAccountData(data).movimientos.map((row) => [String(row.id), row]));
+      const targets = new Set();
+      let applied = 0;
+      for (const item of imputacionesInput) {
+        const row = rows.get(item.movementId);
+        const value = cents(item.importe);
+        if (!row || row.paymentId || row.estado === "ANULADO" || row.estado === "IMPUTADO" || row.importe <= 0
+          || normalizeKey(row.cliente) !== normalizeKey(cliente) || targets.has(item.movementId)
+          || value <= 0 || value > cents(row.importePendiente)) {
+          conflict("El importe a imputar supera el pendiente o el vencimiento no corresponde al cliente.");
+        }
+        targets.add(item.movementId);
+        applied += value;
+      }
+      if (applied !== cents(importe) + credit) conflict("Lo imputado debe coincidir con el cobro nuevo mas el saldo a favor aplicado.");
     }
     if (tipo === "FONDO") {
       const sourcePayment = payments.find((payment) => payment.id === sourcePaymentId && !payment.anulado && normalizeKey(payment.cliente) === normalizeKey(cliente));
@@ -3817,6 +3894,7 @@ class BackupDataSource {
       importe: importeFinal,
       importeFirmado: importeFirmadoFinal,
       saldoFavor: Math.abs(parseMoney(input.saldoFavor)),
+      ...(aplicacionesSaldoFavor.length ? { aplicacionesSaldoFavor } : {}),
       cuentaAsociada: normalizeText(input.cuentaAsociada),
       tipoOrigen: normalizeText(input.tipoOrigen),
       medio: normalizeText(input.medio || "Transferencia"),
@@ -4040,6 +4118,10 @@ class BackupDataSource {
     }
     if (affected.some((payment) => payment.rectificacion)) {
       throw Object.assign(new Error("Este pago forma parte de una rectificacion vinculada y no se puede anular por separado."), { statusCode: 409 });
+    }
+    const advanceUsage = advanceUsageByReceipt(payments);
+    if (affected.some((payment) => advanceUsage.has(payment.id))) {
+      throw Object.assign(new Error("El cobro tiene aplicaciones de saldo a favor vigentes. Anule primero el cobro que aplico ese saldo."), { statusCode: 409 });
     }
     const fundOrigin = affected.find((payment) => normalizeKey(payment.tipo) === "FONDO");
     if (fundOrigin) {
