@@ -6960,7 +6960,7 @@ function renderCuentaCorriente() {
   });
   const shownDue = due.slice(0, 80);
   state.currentAccountExport = {
-    movements, due, allMovements, viewMode, operationsLayout, words, selectedClient, balance, conceptFilter, dueStatus,
+    movements, due, allMovements, payments: state.cuenta.pagos || [], viewMode, operationsLayout, words, selectedClient, balance, conceptFilter, dueStatus,
     operationRange: { from: dateFrom, to: dateTo },
     dueRange: duePanelRange
   };
@@ -9206,8 +9206,10 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
   const workbook = new ExcelJS.Workbook();
   const moneyFormat = '#,##0.00;[Red]-#,##0.00';
   const due = type === "VENCIMIENTOS";
+  const payments = selection.payments || [];
+  const paymentReference = (payment) => payment?.referencia || (payment?.instrumentos?.length === 1 ? payment.instrumentos[0].referencia : "") || "";
   const groups = !due && selection.operationsLayout
-    ? currentAccountBusinessGroups(selection.movements, selection.allMovements, state.cuenta.pagos || [], selection.words)
+    ? currentAccountBusinessGroups(selection.movements, selection.allMovements, payments, selection.words)
     : null;
   const summary = workbook.addWorksheet("Resumen");
   const detail = workbook.addWorksheet(due ? "Vencimientos" : groups ? "Operaciones" : "Estado por cliente", {
@@ -9217,11 +9219,11 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
     row.font = { bold: true, color: { argb: "FFFFFFFF" } };
     row.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF173632" } };
   };
-  const writeDetail = (columns, rows) => {
-    detail.columns = columns.map(([header, width, format]) => ({ header, width, ...(format ? { style: { numFmt: format } } : {}) }));
-    for (const row of rows) detail.addRow(row);
-    detail.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
-    styleHeader(detail.getRow(1));
+  const writeDetail = (columns, rows, sheet = detail) => {
+    sheet.columns = columns.map(([header, width, format]) => ({ header, width, ...(format ? { style: { numFmt: format } } : {}) }));
+    for (const row of rows) sheet.addRow(row);
+    sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    styleHeader(sheet.getRow(1));
   };
   const dateFormat = "dd/mm/yyyy";
   const rows = due ? selection.due : selection.movements;
@@ -9262,6 +9264,12 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
       ["Importe original ($)", 21, moneyFormat], ["Aplicado ($)", 20, moneyFormat], ["Pendiente ($)", 20, moneyFormat]],
     groups.map((group) => [currentAccountExcelDate(group.fecha), group.id, group.type, group.cliente, group.counterpart || "",
       group.heads || null, group.original / 100, group.applied / 100, group.pending / 100]));
+    const receipts = workbook.addWorksheet("Recibos", { views: [{ state: "frozen", ySplit: 1 }] });
+    writeDetail([["Operacion", 15], ["Fecha del recibo", 18, dateFormat], ["N.\u00ba de recibo", 24], ["Referencia", 52],
+      ["Aplicado a la operacion ($)", 28, moneyFormat]],
+    groups.flatMap((group) => group.receipts.map(({ payment, amount }) => [
+      group.id, currentAccountExcelDate(payment.fecha), payment.id, paymentReference(payment), amount / 100
+    ])), receipts);
   } else {
     if (selection.conceptFilter !== "COBRO_CONSIGNATARIA") {
       const label = selection.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes ($)" : "Saldo del filtro ($)";
@@ -9270,11 +9278,15 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
     if (selection.viewMode === "CONSIGNATARIA" && selection.conceptFilter !== "COMISION") {
       summary.addRow(["A recibir de la consignataria ($)", consigneeBuyerReceivableTotal(rows)]).getCell(2).numFmt = moneyFormat;
     }
-    writeDetail([["Fecha", 15, dateFormat], ["Vencimiento", 15, dateFormat], ["Cliente", 32], ["Concepto", 72], ["Comprobante", 36],
+    const paymentsById = new Map(payments.map((payment) => [payment.id, payment]));
+    writeDetail([["Fecha", 15, dateFormat], ["Vencimiento", 15, dateFormat], ["Cliente", 32], ["Concepto", 72],
+      ["N.\u00ba de recibo", 24], ["Referencia / comprobante", 42],
       ["Operacion", 15], ["Animales", 11], ["Importe original ($)", 21, moneyFormat], ["Imputado ($)", 20, moneyFormat],
       ["Pendiente ($)", 20, moneyFormat], ["Estado", 22]], rows.map((row) => [
       currentAccountExcelDate(row.fecha), currentAccountExcelDate(row.vencimiento), row.cliente || "",
-      currentAccountConceptText(row, selection.viewMode), row.comprobante || "", row.operacion || "", currentAccountOperationHeads(row) || null,
+      currentAccountConceptText(row, selection.viewMode), row.paymentId || null,
+      row.comprobante && row.comprobante !== "-" ? row.comprobante : paymentReference(paymentsById.get(row.paymentId)),
+      row.operacion || "", currentAccountOperationHeads(row) || null,
       Number(row.importe || 0), row.paymentId ? null : Math.sign(row.importe) * Number(row.importeImputado || 0),
       row.paymentId ? null : amount(row), currentAccountMovementStatusForDisplay(row, selection.viewMode)
     ]));
