@@ -7,17 +7,21 @@ const state = {
   documentos: [],
   fieldContracts: [],
   fieldLeases: [],
+  fieldCretalBills: [],
+  fieldCretalPayment: null,
   vista: "tablero",
   selectedClientId: "",
   editingRenspa: "",
   showAllClients: false,
   selectedOperationId: "",
+  operationReadOnly: false,
   categorias: [],
   tabRules: [],
   currentOperation: null,
   operationStep: "operation",
   reportMode: "auto",
   editingSaleLineId: "",
+  editingPartialBillingId: "",
   editingExternalMovementId: "",
   liquidationFacturadoTouched: false,
   liquidationCashProdTouched: false,
@@ -31,9 +35,11 @@ const state = {
   commissionistPage: 1,
   operationSearchRows: [],
   operationSearchPage: 1,
+  buyerSummaryRows: [],
   fieldQuoteRows: [],
   editingFieldQuoteId: "",
   fieldLeasePaymentRows: [],
+  fieldLeaseAgendaDue: null,
   fieldLeaseAdjustmentRows: [],
   fieldLeaseProductQuoteRows: [],
   fieldLeaseLineQuoteRows: [],
@@ -62,7 +68,8 @@ let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
 const TABLE_PAGE_SIZE = 25;
-const APP_BUILD = "20261026-cotizaciones-editables-v20";
+const APP_BUILD = "20261201-edicion-liquidacion-parcial-v38";
+const BUYER_PROVISIONAL_IVA_RATE = 0.105;
 
 const currency = new Intl.NumberFormat("es-AR", {
   style: "currency",
@@ -217,6 +224,17 @@ function showFieldsTab(tab = "contratos") {
       node.className = "form-message error";
     });
   }
+  if (target === "resumen" || target === "cretal") refreshFieldConsolidated(target);
+  if (state.fieldCretalPayment) closeFieldCretalPayment();
+  if (target === "calculo") {
+    fetchJson("/api/campos/cretal").then((result) => {
+      state.fieldCretalBills = result.items || [];
+      if ($('[data-fields-tab-panel="calculo"].active')) renderFieldLeaseCretal();
+    }).catch((error) => {
+      $("#field-lease-cretal-message").textContent = error.message;
+      $("#field-lease-cretal").hidden = false;
+    });
+  }
 }
 
 function preferredInitialView() {
@@ -345,6 +363,275 @@ async function loadFieldModuleData(force = false) {
   renderFieldContracts();
   renderFieldLeases();
   renderFieldDueAgenda();
+}
+
+async function refreshFieldConsolidated(tab) {
+  const message = $(tab === "resumen" ? "#field-summary-message" : "#field-cretal-message");
+  try {
+    await loadFieldModuleData();
+    state.fieldCretalBills = (await fetchJson("/api/campos/cretal")).items || [];
+    message.textContent = "";
+    renderFieldConsolidated();
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  }
+}
+
+function fieldOptions(selector, values, placeholder) {
+  const select = $(selector);
+  const previous = select.value;
+  const options = [...new Map(values.filter(Boolean).map((value) => [normalizeSearch(value), value])).values()]
+    .sort((a, b) => a.localeCompare(b, "es"));
+  select.replaceChildren(new Option(placeholder, ""), ...options.map((value) => new Option(value, value)));
+  if (options.includes(previous)) select.value = previous;
+}
+
+function fieldCretalParties() {
+  const farm = normalizeSearch($("#field-cretal-farm").value);
+  const owner = normalizeSearch($("#field-cretal-owner").value);
+  const groups = state.fieldContracts.filter((item) => farm && normalizeSearch(item.campo) === farm)
+    .map(fieldContractPartyRowsFromContract);
+  fieldOptions("#field-cretal-owner", groups.flat().filter((row) => row.tipo === "ARRENDADOR").map((row) => row.nombre), "Seleccione");
+  const tenants = groups.filter((rows) => owner && rows.some((row) => row.tipo === "ARRENDADOR" && normalizeSearch(row.nombre) === owner))
+    .flat().filter((row) => row.tipo === "ARRENDATARIO").map((row) => row.nombre);
+  fieldOptions("#field-cretal-tenant-a", tenants, "Seleccione");
+  fieldOptions("#field-cretal-tenant-b", tenants, "Seleccione");
+}
+
+function fieldSummaryQuarter(value) {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const quarter = Math.ceil(Number(match[2]) / 3);
+  return {
+    from: dateToInputValue(new Date(year, (quarter - 1) * 3, 1)),
+    to: dateToInputValue(new Date(year, quarter * 3, 0)),
+    label: `Trimestre ${quarter} / ${year}`
+  };
+}
+
+function fieldSummaryContractRows(agenda, role, person, farm, quarter) {
+  const roleOpposite = role === "ARRENDADOR" ? "ARRENDATARIO" : "ARRENDADOR";
+  return agenda.flatMap((due) => {
+    const { contract, lease } = due;
+    if (due.dueDate < quarter.from || due.dueDate > quarter.to
+      || (farm && normalizeSearch(contract.campo) !== farm)) return [];
+    const parties = fieldContractPartyRowsFromContract(contract);
+    const roleParties = parties.filter((row) => row.tipo === role && row.nombre);
+    if (!roleParties.some((row) => normalizeSearch(row.nombre) === person)) return [];
+    const counterpart = parties.filter((row) => row.tipo === roleOpposite).map((row) => row.nombre).filter(Boolean).join(" / ");
+    const base = Number(lease?.totalPesos || 0);
+    const distribution = (lease?.distribucionPartes || []).filter((row) => row.tipo === role && normalizeSearch(row.nombre) === person);
+    const amount = !lease ? null : distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.totalCuota || 0), 0)
+      : roleParties.length === 1 ? base : null;
+    const billed = distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.facturado || 0), 0)
+      : Number(lease?.facturadoTotal || 0);
+    const cash = distribution.length
+      ? distribution.reduce((sum, row) => sum + Number(row.efectivo || 0), 0)
+      : Number(lease?.efectivoTotal || 0);
+    const hasSplit = amount != null && Math.abs(amount - billed - cash) < 0.01;
+    const paymentRows = (lease?.pagos || []).filter((payment) => isFieldLeaseSettledPayment(payment)
+      && !isFieldLeaseCommissionPayment(payment) && fieldLeasePaymentAppliesToParty(payment, role));
+    const ambiguous = roleParties.length > 1 && paymentRows.some((payment) => !payment.partyKey);
+    const partyKeys = new Set(roleParties.filter((row) => normalizeSearch(row.nombre) === person).map(fieldLeasePartyRowKey));
+    const paid = amount == null || ambiguous ? null : paymentRows
+      .filter((payment) => roleParties.length === 1 || partyKeys.has(payment.partyKey))
+      .reduce((sum, payment) => sum + Number(payment.importe || 0), 0);
+    const products = [lease?.facturadoDetalle, lease?.efectivoDetalle].flatMap((part) => part?.lineas?.length ? part.lineas : part ? [part] : []);
+    const bases = [...new Set((products.length ? products.map((part) => part.base) : [contract.facturadoBase, contract.efectivoBase])
+      .filter((part) => part && /CARNE|SOJA|MAIZ|TRIGO|CEREAL/.test(part)))].map(fieldContractProductLabel);
+    return [{
+      date: due.dueDate, farm: contract.campo, concept: "Alquiler",
+      detail: `${fieldContractLabel(contract)}${due.cuotaNumero ? ` | Cuota ${due.cuotaNumero}` : ""}${bases.length ? ` | ${[...new Set(bases)].join(" / ")}` : ""}`,
+      counterpart, amount, paid, billed: hasSplit ? billed : null, cash: hasSplit ? cash : null,
+      status: !lease ? "Sin calcular" : amount == null || ambiguous ? "Sin discriminar por parte" : ""
+    }];
+  });
+}
+
+function fieldCretalPaid(share) {
+  return (share.pagos || []).reduce((sum, payment) => sum + Math.round(payment.importe * 100), 0) / 100;
+}
+
+function fieldSummaryCretalRows(bills, role, person, farm, quarter) {
+  return bills.filter((bill) => {
+    const due = formatDateForInput(bill.vencimiento);
+    return !bill.anulado && due >= quarter.from && due <= quarter.to && (!farm || normalizeSearch(bill.campo) === farm);
+  }).flatMap((bill) => (bill.reintegros || [])
+    .filter((share) => normalizeSearch(role === "ARRENDADOR" ? bill.pagador : share.arrendatario) === person)
+    .map((share) => ({
+      date: formatDateForInput(bill.vencimiento), farm: bill.campo, concept: "Reintegro pago CRETAL",
+      detail: `${bill.mes} | ${bill.referencia}`,
+      counterpart: role === "ARRENDADOR" ? share.arrendatario : bill.pagador,
+      amount: share.importe, paid: fieldCretalPaid(share)
+    })));
+}
+
+function fieldLeaseCretalRows(bills, contract, quarter) {
+  if (!contract?.campo || !quarter) return [];
+  const parties = fieldContractPartyRowsFromContract(contract);
+  const owners = new Set(parties.filter((row) => row.tipo === "ARRENDADOR").map((row) => normalizeSearch(row.nombre)));
+  const tenants = new Set(parties.filter((row) => row.tipo === "ARRENDATARIO").map((row) => normalizeSearch(row.nombre)));
+  return bills.filter((bill) => {
+    const date = formatDateForInput(bill.vencimiento);
+    return !bill.anulado && normalizeSearch(bill.campo) === normalizeSearch(contract.campo)
+      && owners.has(normalizeSearch(bill.pagador)) && date >= quarter.from && date <= quarter.to;
+  }).flatMap((bill) => (bill.reintegros || [])
+    .filter((share) => tenants.has(normalizeSearch(share.arrendatario))).map((share) => ({ bill, share })));
+}
+
+function renderFieldLeaseCretal(calc = fieldLeaseCurrentInput()) {
+  const target = $("#field-lease-cretal");
+  const contract = currentFieldContractForCalculation();
+  const quarter = fieldSummaryQuarter(formatDateForInput(state.fieldLeaseAgendaDue?.date || calc.vencimiento || calc.fecha).slice(0, 7));
+  const rows = fieldLeaseCretalRows(state.fieldCretalBills, contract, quarter);
+  target.hidden = !rows.length;
+  if (!rows.length) return;
+  $("#field-lease-cretal-period").textContent = `${quarter.label} | Saldo separado del alquiler`;
+  $("#field-lease-cretal-body").innerHTML = rows.map(({ bill, share }) => {
+    const paid = fieldCretalPaid(share);
+    const balance = Math.max(0, Math.round((share.importe - paid) * 100)) / 100;
+    return `<tr><td>${escapeHtml(bill.mes)} | ${escapeHtml(bill.referencia)}</td>
+      <td>${escapeHtml(bill.pagador)}</td><td>${escapeHtml(share.arrendatario)}</td>
+      <td class="amount">${moneyValue(share.importe)}</td><td class="amount">${moneyValue(paid)}</td><td class="amount">${moneyValue(balance)}</td>
+      <td>${state.usuario?.rol === "ADMIN" && balance > 0 ? `<button type="button" class="small-button" data-cretal-bill="${escapeHtml(bill.id)}" data-cretal-share="${escapeHtml(share.id)}">Registrar reintegro</button>` : ""}</td></tr>`;
+  }).join("");
+}
+
+function renderFieldSummary() {
+  const role = $("#field-summary-role").value;
+  const names = state.fieldContracts.flatMap(fieldContractPartyRowsFromContract)
+    .filter((row) => row.tipo === role).map((row) => row.nombre);
+  fieldOptions("#field-summary-party", names, "Seleccione");
+  const person = normalizeSearch($("#field-summary-party").value);
+  const farm = normalizeSearch($("#field-summary-farm").value);
+  const quarter = fieldSummaryQuarter($("#field-summary-month").value);
+  const body = $("#field-summary-detail");
+  const print = $("#field-summary-print");
+  print.disabled = true;
+  if (!person || !quarter) {
+    body.innerHTML = '<p class="subtle">Seleccione una persona y un trimestre.</p>';
+    return;
+  }
+  const rows = [...fieldSummaryContractRows(fieldDueAgendaRows(), role, person, farm, quarter),
+    ...fieldSummaryCretalRows(state.fieldCretalBills, role, person, farm, quarter)];
+  rows.sort((a, b) => a.date.localeCompare(b.date) || a.concept.localeCompare(b.concept));
+  const heading = `${$("#field-summary-party").value} | ${quarter.label}`;
+  const balance = (row) => Math.max(0, Math.round(row.amount * 100) - Math.round(row.paid * 100)) / 100;
+  const value = (amount) => amount == null ? "-" : moneyValue(amount);
+  const total = rows.filter((row) => row.amount != null && row.paid != null).reduce((sum, row) => sum + balance(row), 0);
+  const billedTotal = rows.reduce((sum, row) => sum + (row.billed || 0), 0);
+  const cashTotal = rows.reduce((sum, row) => sum + (row.cash || 0), 0);
+  body.innerHTML = `<h3>${escapeHtml(heading)}</h3>
+    <div class="table-wrap compact-table"><table>
+      <thead><tr><th>Vto. / cierre</th><th>Campo</th><th>Concepto</th><th>Detalle</th><th>${role === "ARRENDADOR" ? "Arrendatario" : "Arrendador"}</th><th>Facturado / contrato</th><th>Efectivo</th><th>Importe</th><th>Pagado</th><th>Pendiente</th></tr></thead>
+      <tbody>${rows.map((row) => `<tr><td>${escapeHtml(formatDisplayDate(parseAnyLocalDate(row.date)))}</td><td>${escapeHtml(row.farm)}</td>
+        <td>${escapeHtml(row.concept)}</td><td>${escapeHtml(row.detail)}</td><td>${escapeHtml(row.counterpart)}</td>
+        <td class="amount">${value(row.billed)}</td><td class="amount">${value(row.cash)}</td>
+        <td class="amount">${value(row.amount)}</td><td class="amount">${value(row.paid)}</td>
+        <td class="amount">${row.status || value(balance(row))}</td></tr>`).join("") || '<tr><td colspan="10">Sin movimientos en este trimestre.</td></tr>'}</tbody>
+      <tfoot><tr class="total"><th colspan="5">Totales de alquiler discriminados</th><td class="amount">${moneyValue(billedTotal)}</td><td class="amount">${moneyValue(cashTotal)}</td><td colspan="3"></td></tr>
+        <tr class="total"><th colspan="9">Total pendiente determinado</th><td class="amount">${moneyValue(total)}</td></tr></tfoot>
+    </table></div><p class="subtle">Importes de alquiler sin comisiones.</p>`;
+  print.disabled = !rows.length;
+}
+
+function printFieldSummary() {
+  const popup = window.open("", "_blank");
+  if (!popup) return;
+  popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Resumen de arrendamientos</title>
+    <style>body{font:12px Arial;margin:22px;color:#243632}table{width:100%;border-collapse:collapse}th,td{border:1px solid #c4cdca;padding:6px;text-align:left}.amount{text-align:right;white-space:nowrap}@page{size:A4 landscape;margin:10mm}</style></head>
+    <body><h1>Resumen de arrendamientos</h1>${$("#field-summary-detail").innerHTML}</body></html>`);
+  popup.document.close();
+  popup.print();
+}
+
+function renderFieldCretal() {
+  const canWrite = state.usuario?.rol === "ADMIN";
+  $("#field-cretal-form").hidden = !canWrite;
+  $("#field-cretal-body").innerHTML = state.fieldCretalBills.filter((bill) => !bill.anulado)
+    .sort((a, b) => b.mes.localeCompare(a.mes))
+    .map((bill) => `<tr><td>${escapeHtml(bill.mes)}<br>${escapeHtml(bill.referencia)}</td>
+      <td>${escapeHtml(bill.campo)}</td><td>${escapeHtml(bill.pagador)}<br>${escapeHtml(bill.fecha)} | ${moneyValue(bill.importe)}</td>
+      <td>${moneyValue(bill.importePropio)}</td><td>${bill.reintegros.map((share) => {
+        const paid = fieldCretalPaid(share);
+        const balance = Math.max(0, Math.round((share.importe - paid) * 100)) / 100;
+        return `<div><strong>${escapeHtml(share.arrendatario)}</strong> | ${moneyValue(share.importe)} | Pagado ${moneyValue(paid)} | Pendiente ${moneyValue(balance)}
+          ${canWrite && balance ? ` <button type="button" class="small-button" data-cretal-bill="${escapeHtml(bill.id)}" data-cretal-share="${escapeHtml(share.id)}">Registrar reintegro</button>` : ""}
+          ${share.pagos?.length ? `<details><summary>Pagos</summary>${share.pagos.map((payment) => `<div>${escapeHtml(payment.fecha)} | ${moneyValue(payment.importe)} | ${escapeHtml(payment.referencia)}</div>`).join("")}</details>` : ""}</div>`;
+      }).join("")}</td></tr>`).join("") || '<tr><td colspan="5">Sin facturas CRETAL cargadas.</td></tr>';
+}
+
+function renderFieldConsolidated() {
+  const today = dateToInputValue(new Date());
+  for (const [selector, value] of [["#field-summary-month", today.slice(0, 7)], ["#field-cretal-month", today.slice(0, 7)], ["#field-cretal-date", today]]) {
+    if (!$(selector).value) $(selector).value = value;
+  }
+  const farms = state.fieldContracts.map((item) => item.campo);
+  fieldOptions("#field-summary-farm", farms, "Todos");
+  fieldOptions("#field-cretal-farm", farms, "Seleccione");
+  fieldCretalParties();
+  renderFieldSummary();
+  renderFieldCretal();
+}
+
+async function saveFieldCretalForm(event, payment = false) {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type='submit']");
+  if (button.disabled) return;
+  const target = state.fieldCretalPayment;
+  if (payment && !target) return;
+  const route = payment ? `/${encodeURIComponent(target.billId)}/${encodeURIComponent(target.shareId)}/pagos` : "";
+  const prefix = payment ? "#field-cretal-payment-" : "#field-cretal-";
+  const payload = {
+    fecha: $(prefix + "date").value, importe: numberValue(prefix + "amount"), referencia: $(prefix + "reference").value,
+    ...(!payment ? {
+      campo: $("#field-cretal-farm").value, pagador: $("#field-cretal-owner").value, mes: $("#field-cretal-month").value,
+      arrendatario1: $("#field-cretal-tenant-a").value, arrendatario2: $("#field-cretal-tenant-b").value
+    } : {})
+  };
+  const message = $(payment && target.inLease ? "#field-lease-cretal-message" : "#field-cretal-message");
+  button.disabled = true;
+  try {
+    state.fieldCretalBills = (await fetchJson(`/api/campos/cretal${route}`, { method: "POST", body: JSON.stringify(payload) })).items;
+    if (payment) closeFieldCretalPayment();
+    $(prefix + "reference").value = "";
+    $(prefix + "amount").value = "";
+    renderFieldCretal();
+    renderFieldSummary();
+    if (payment && target.inLease) renderFieldLeaseCretal();
+    message.textContent = payment ? "Reintegro registrado." : "Factura CRETAL guardada.";
+    message.className = "form-message ok";
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function closeFieldCretalPayment() {
+  state.fieldCretalPayment = null;
+  $("#field-cretal-payment-form").hidden = true;
+}
+
+function openFieldCretalPayment(button) {
+  const bill = state.fieldCretalBills.find((item) => item.id === button.dataset.cretalBill);
+  const share = bill?.reintegros.find((item) => item.id === button.dataset.cretalShare);
+  if (!share) return;
+  const inLease = Boolean(button.closest("#field-lease-cretal"));
+  state.fieldCretalPayment = { billId: bill.id, shareId: share.id, inLease };
+  const form = $("#field-cretal-payment-form");
+  $(inLease ? "#field-lease-cretal-payment-host" : "#field-cretal-payment-host").append(form);
+  form.reset();
+  $("#field-cretal-payment-title").textContent = `Registrar reintegro | ${share.arrendatario} | ${bill.referencia}`;
+  $("#field-cretal-payment-date").value = dateToInputValue(new Date());
+  setMoneyInput("#field-cretal-payment-amount", share.importe - fieldCretalPaid(share));
+  form.hidden = false;
+  $("#field-cretal-payment-date").focus();
 }
 
 function filenameFromDisposition(disposition, fallback) {
@@ -2102,6 +2389,11 @@ function useFieldContractInCalculation(item = currentFieldContractForCalculation
     setFieldContractMessage("Seleccione un contrato guardado o complete los datos del contrato para usarlo en el calculo.", "error");
     return;
   }
+  const savedLease = (state.fieldLeases || []).find((lease) => lease.id === $("#field-lease-id")?.value);
+  if (savedLease && !fieldLeaseContractMatchesDue(savedLease, { contract: item })) resetFieldLeaseForm();
+  if (state.fieldLeaseAgendaDue && state.fieldLeaseAgendaDue.contractId !== String(item.id || "")) {
+    state.fieldLeaseAgendaDue = null;
+  }
   state.activeFieldContract = item;
   if (item.id) fillFieldContractForm(item);
   state.activeFieldContract = fieldContractPayload();
@@ -2927,6 +3219,7 @@ function updateFieldLeasePreview() {
   if (!$("#field-lease-total")) return;
   renderFieldLeaseLineQuoteRows(currentFieldContractForCalculation() || {});
   const calc = fieldLeaseCurrentInput();
+  renderFieldLeaseCretal(calc);
   const setPreview = (selector, value) => {
     const node = $(selector);
     if (node) node.textContent = value;
@@ -3059,6 +3352,7 @@ function fieldLeaseMissingRuleMessage(payload) {
 
 function resetFieldLeaseForm() {
   $("#field-lease-form")?.reset();
+  state.fieldLeaseAgendaDue = null;
   if ($("#field-lease-id")) $("#field-lease-id").value = "";
   const today = new Date().toISOString().slice(0, 10);
   $("#field-lease-date").value = today;
@@ -3758,6 +4052,8 @@ function renderFieldLeases() {
   $("#field-lease-body").innerHTML = rows.length
     ? rows.map((item) => `<tr>
         <td>${escapeHtml(item.fecha || "-")}</td>
+        <td>${escapeHtml(item.vencimiento || "-")}${item.vencimientoAgenda && item.vencimientoAgenda !== item.vencimiento
+          ? `<br><small>Agenda: ${escapeHtml(item.vencimientoAgenda)}</small>` : ""}</td>
         <td>${escapeHtml(item.cliente || "-")}</td>
         <td>${escapeHtml(item.campo || "-")}</td>
         <td>${escapeHtml(item.cereal || "-")}</td>
@@ -3766,7 +4062,7 @@ function renderFieldLeases() {
         <td>${moneyValue(fieldLeaseHistoryAppliedAmount(item))}</td>
         <td><button type="button" class="small-button" data-field-lease-open="${escapeHtml(item.id)}">Abrir</button> <button type="button" class="small-button" data-field-lease-print="${escapeHtml(item.id)}" data-field-lease-audience="GENERAL">Reporte</button> <button type="button" class="small-button" data-field-lease-receipt="${escapeHtml(item.id)}" data-field-lease-receipt-role="ARRENDADOR">Recibo arr.</button> <button type="button" class="small-button" data-field-lease-receipt="${escapeHtml(item.id)}" data-field-lease-receipt-role="ARRENDATARIO">Recibo arrendat.</button> <button type="button" class="small-button danger-button" data-field-lease-delete="${escapeHtml(item.id)}">Eliminar</button></td>
       </tr>${fieldLeaseHistoryPartyReceiptRow(item)}`).join("")
-    : `<tr><td colspan="8">Sin calculos de arrendamiento cargados.</td></tr>`;
+    : `<tr><td colspan="9">Sin calculos de arrendamiento cargados.</td></tr>`;
   updateFieldLeasePreview();
 }
 
@@ -3775,7 +4071,7 @@ function fieldLeaseHistoryPartyReceiptRow(item = {}) {
   const landlords = rows.filter((row) => String(row.tipo || "").toUpperCase() === "ARRENDADOR" && row.nombre);
   if (landlords.length <= 1) return "";
   const buttons = landlords.map((row) => `<button type="button" class="small-button" data-field-lease-party-receipt="${escapeHtml(item.id)}" data-field-party-key="${escapeHtml(fieldLeasePartyRowKey(row))}">Recibo ${escapeHtml(row.nombre)}</button>`).join(" ");
-  return `<tr class="cc-detail-row"><td colspan="8"><strong>Recibos individuales arrendador:</strong> ${buttons}</td></tr>`;
+  return `<tr class="cc-detail-row"><td colspan="9"><strong>Recibos individuales arrendador:</strong> ${buttons}</td></tr>`;
 }
 
 function fieldDateValue(value) {
@@ -3990,7 +4286,7 @@ function fieldContractDueRows(contract = {}) {
 
 function fieldLeaseContractMatchesDue(lease = {}, due = {}) {
   const contract = due.contract || {};
-  if (contract.id && lease.contratoId && String(contract.id) === String(lease.contratoId)) return true;
+  if (contract.id && lease.contratoId) return String(contract.id) === String(lease.contratoId);
   const sameContract = normalizeSearch(lease.contrato || "") && normalizeSearch(lease.contrato || "") === normalizeSearch(contract.nombre || "");
   const sameFarm = normalizeSearch(lease.campo || "") && normalizeSearch(lease.campo || "") === normalizeSearch(contract.campo || "");
   const sameOwner = normalizeSearch(lease.cliente || "") && normalizeSearch(lease.cliente || "") === normalizeSearch(contract.arrendador || "");
@@ -4000,21 +4296,38 @@ function fieldLeaseContractMatchesDue(lease = {}, due = {}) {
 
 function fieldLeaseDueMatchScore(lease = {}, due = {}) {
   const contract = due.contract || {};
-  const leaseDue = formatDateForInput(lease.vencimiento);
+  const leaseDue = formatDateForInput(nextFieldBusinessDay(lease.vencimientoAgenda || lease.vencimiento));
   const dueDate = formatDateForInput(due.dueDate);
   const dueInstallmentId = String(due.cuotaManualId || "");
-  const leaseInstallmentId = String(lease.cuotaManualId || "");
+  const leaseInstallmentId = String(lease.cuotaManualIdAgenda || lease.cuotaManualId || "");
   if (!fieldLeaseContractMatchesDue(lease, due) || !leaseDue || !dueDate) return 0;
   if (dueInstallmentId || leaseInstallmentId) {
     return dueInstallmentId
       && leaseInstallmentId
       && dueInstallmentId === leaseInstallmentId
       && leaseDue === dueDate
-      ? 100
+      ? lease.vencimientoAgenda ? 110 : 100
       : 0;
   }
-  if (leaseDue === dueDate) return contract.id && lease.contratoId ? 95 : 90;
+  if (leaseDue === dueDate) return lease.vencimientoAgenda ? 110 : (contract.id && lease.contratoId ? 95 : 90);
   return 0;
+}
+
+function findLegacyFieldLeaseForDue(due, leases, usedLeaseIds) {
+  const contract = due.contract || {};
+  const dueDate = formatDateForInput(due.dueDate);
+  if (!contract.id || !dueDate || due.source !== "FRECUENCIA" || due.cuotaManualId) return null;
+  const candidates = leases.filter((lease) =>
+    lease.id && !usedLeaseIds.has(String(lease.id)) && !lease.vencimientoAgenda && !lease.cuotaManualId
+    && formatDateForInput(lease.fecha) === dueDate
+    && formatDateForInput(lease.vencimiento).slice(0, 7) === dueDate.slice(0, 7)
+    && (lease.contratoId ? String(lease.contratoId) === String(contract.id)
+      : contract.nombre && contract.arrendador && contract.campo
+        && normalizeSearch(lease.contrato) === normalizeSearch(contract.nombre)
+        && normalizeSearch(lease.cliente) === normalizeSearch(contract.arrendador)
+        && normalizeSearch(lease.campo) === normalizeSearch(contract.campo))
+  );
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 function fieldLeaseMatchesDue(lease = {}, due = {}) {
@@ -4060,31 +4373,34 @@ function fieldDueStatusClass(status) {
 }
 
 function fieldDueAgendaRows() {
+  const dues = fieldContractsForDueAgenda().flatMap(fieldContractDueRows);
   const usedLeaseIds = new Set();
-  return fieldContractsForDueAgenda().flatMap((contract) =>
-    fieldContractDueRows(contract).map((due) => {
-      const lease = findFieldLeaseForDue(due, usedLeaseIds);
-      if (lease?.id) usedLeaseIds.add(String(lease.id));
-      const status = fieldDueStatus(due, lease);
-      return {
-        ...due,
-        lease,
-        status,
-        importe: lease ? Number(lease.totalConComision || lease.totalPesos || 0) : 0,
-        aplicado: lease ? fieldLeaseHistoryAppliedAmount(lease) : 0
-      };
-    })
-  );
+  const matches = dues.map((due) => {
+    const lease = findFieldLeaseForDue(due, usedLeaseIds);
+    if (lease?.id) usedLeaseIds.add(String(lease.id));
+    return lease;
+  });
+  return dues.map((due, index) => {
+    const lease = matches[index] || findLegacyFieldLeaseForDue(due, state.fieldLeases || [], usedLeaseIds);
+    if (lease?.id) usedLeaseIds.add(String(lease.id));
+    return {
+      ...due,
+      lease,
+      status: fieldDueStatus(due, lease),
+      importe: lease ? Number(lease.totalConComision || lease.totalPesos || 0) : 0,
+      aplicado: lease ? fieldLeaseHistoryAppliedAmount(lease) : 0
+    };
+  });
 }
 
-function filteredFieldDueAgendaRows() {
+function filteredFieldDueAgendaRows(agenda = fieldDueAgendaRows()) {
   const from = parseAnyLocalDate($("#field-due-from")?.value || "");
   const to = parseAnyLocalDate($("#field-due-to")?.value || "");
   const statusFilter = String($("#field-due-status")?.value || "TODOS").toUpperCase();
   const search = normalizeSearch($("#field-due-search")?.value || "");
   const fromTime = from ? dateOnly(from).getTime() : 0;
   const toTime = to ? dateOnly(to).getTime() : 0;
-  return fieldDueAgendaRows()
+  return agenda
     .filter((row) => {
       const dueTime = fieldDateValue(row.dueDate);
       if (fromTime && dueTime < fromTime) return false;
@@ -4111,7 +4427,8 @@ function filteredFieldDueAgendaRows() {
 function renderFieldDueAgenda() {
   const body = $("#field-due-body");
   if (!body) return;
-  const rows = filteredFieldDueAgendaRows();
+  const agenda = fieldDueAgendaRows();
+  const rows = filteredFieldDueAgendaRows(agenda);
   const pending = rows.filter((row) => row.status === "PENDIENTE_CALCULO").length;
   const overdue = rows.filter((row) => row.status === "VENCIDA").length;
   const calculatedTotal = rows.reduce((sum, row) => sum + Number(row.importe || 0), 0);
@@ -4147,7 +4464,15 @@ function openFieldDueCalculation(contractId = "", dueDate = "", installmentId = 
     $("#field-due-message").className = "form-message error";
     return;
   }
+  const due = fieldDueAgendaRows().find((row) => String(row.contract.id) === String(contractId)
+    && row.dueDate === dueDate && String(row.cuotaManualId || "") === String(installmentId));
+  if (due?.lease) {
+    fillFieldLeaseForm(due.lease, due);
+    return;
+  }
+  resetFieldLeaseForm();
   useFieldContractInCalculation(contract);
+  state.fieldLeaseAgendaDue = { contractId: String(contractId), date: formatDateForInput(dueDate), installmentId: String(installmentId) };
   if ($("#field-lease-id")) $("#field-lease-id").value = "";
   state.fieldLeasePaymentRows = [];
   state.fieldLeaseAdjustmentRows = [];
@@ -4180,10 +4505,16 @@ function findFieldContractForLease(item = {}) {
   )) || null;
 }
 
-function fillFieldLeaseForm(item) {
+function fillFieldLeaseForm(item, due = null) {
   if (!item) return;
+  if (!due && !item.vencimientoAgenda) due = fieldDueAgendaRows().find((row) => row.lease?.id === item.id);
   clearFieldQuoteInputs();
   const relatedContract = findFieldContractForLease(item);
+  state.fieldLeaseAgendaDue = (due || item.vencimientoAgenda) ? {
+    contractId: String(due?.contract?.id || item.contratoId || relatedContract?.id || ""),
+    date: formatDateForInput(due?.dueDate || item.vencimientoAgenda),
+    installmentId: String(due?.cuotaManualId || item.cuotaManualIdAgenda || item.cuotaManualId || "")
+  } : null;
   if (relatedContract) {
     fillFieldContractForm(relatedContract);
   } else {
@@ -4247,9 +4578,21 @@ function fillFieldLeaseForm(item) {
 
 async function saveFieldLease(event) {
   event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type='submit']");
+  if (submit.disabled) return;
+  submit.disabled = true;
   try {
     updateFieldLeasePreview();
     const payload = fieldLeaseCurrentInput();
+    const origin = state.fieldLeaseAgendaDue;
+    if (origin) {
+      if (String(payload.contratoId) !== origin.contractId || String(payload.cuotaManualId) !== origin.installmentId) {
+        setFieldLeaseMessage("El contrato o la cuota no coinciden con el vencimiento abierto. Vuelva a abrir la cuota desde Vencimientos.", "error");
+        return;
+      }
+      payload.vencimientoAgenda = origin.date;
+      payload.cuotaManualIdAgenda = origin.installmentId;
+    }
     if (!payload.cliente && !payload.contrato && !payload.campo) {
       setFieldLeaseMessage("Cargue al menos contrato, cliente o campo.", "error");
       return;
@@ -4270,6 +4613,8 @@ async function saveFieldLease(event) {
     setFieldLeaseMessage("Calculo guardado correctamente.", "ok");
   } catch (error) {
     setFieldLeaseMessage(error.message, "error");
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -4817,8 +5162,6 @@ function renderMetrics() {
   $("#metric-operaciones").textContent = state.operaciones.length;
   $("#metric-movimientos").textContent = state.cuenta ? state.cuenta.movimientosExternos : "-";
   $("#metric-pagos").textContent = state.cuenta ? state.cuenta.pagosCobros : "-";
-  $("#cc-total-movimientos").textContent = state.cuenta ? currency.format(state.cuenta.totalMovimientos) : "-";
-  $("#cc-total-pagos").textContent = state.cuenta ? currency.format(state.cuenta.totalPagos) : "-";
   renderDashboardDueLists();
 }
 
@@ -5154,11 +5497,314 @@ function renderOperationSearchPage() {
           <td>${plainNumberValue(summary.heads)}</td>
           <td>${plainNumberValue(summary.kilos)} kgs</td>
           <td>${moneyValue(summary.amount)}</td>
-          <td>${statusInfo.annulled ? '<span class="subtle">Sin acciones</span>' : statusInfo.derived ? `<div class="operation-row-actions"><span class="subtle">Registro comercial</span><button type="button" class="operation-action-button operation-action-reactivate" data-reactivate-operation="${escapeHtml(operation.id)}" title="Reactivar operacion" aria-label="Reactivar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8634;</span></button></div>` : `<button type="button" class="small-button" data-open-operation-search="${escapeHtml(operation.id)}">Abrir</button>`}</td>
+          <td>${statusInfo.annulled ? '<span class="subtle">Sin acciones</span>' : statusInfo.derived ? `<div class="operation-row-actions"><span class="subtle">Registro comercial</span><button type="button" class="operation-action-button operation-action-view" data-view-derived-operation="${escapeHtml(operation.id)}" title="Ver carga original" aria-label="Ver carga original de la operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#128065;</span></button><button type="button" class="operation-action-button operation-action-reactivate" data-reactivate-operation="${escapeHtml(operation.id)}" title="Reactivar operacion" aria-label="Reactivar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8634;</span></button></div>` : `<button type="button" class="small-button" data-open-operation-search="${escapeHtml(operation.id)}">Abrir</button>`}</td>
         </tr>`;
       }).join("")
     : `<tr><td colspan="11">No hay operaciones para los filtros aplicados.</td></tr>`;
   renderPagination("#operation-search-pagination", page, "operation-search");
+}
+
+function buyerSummaryParty(operation, side, allowConsignataria = false) {
+  return operation[side] || operation.draftData?.[side]
+    || (allowConsignataria && side === "comprador" ? operation.consignataria || operation.draftData?.consignataria : "") || "";
+}
+
+function buyerSummaryMatches(operation, { side, client, from, to }) {
+  const status = operationSearchStatusInfo(operation);
+  if (status.annulled || status.derived || !normalizeSearch(buyerSummaryParty(operation, side)).includes(client)) return false;
+  const date = operationSearchDate(operation);
+  if (!date) return !from && !to;
+  return (!from || date >= from) && (!to || date <= to);
+}
+
+function buyerSummaryMetrics(operation, side = "comprador") {
+  const seller = side === "vendedor";
+  const lines = operation.saleLines || operation.draftData?.saleLines || [];
+  const lineTotals = lines.reduce((acc, line) => {
+    const calc = saleLineCalcValue(line, seller ? "vend" : "comp");
+    const enteredNetKilos = Number((seller ? line.kgNetoVend : line.kgComp || line.kgNetoVend) || 0);
+    const kilos = Number(calc.kgCalculo || enteredNetKilos || line.kgBruto || 0);
+    const grossKilos = Number(line.kgBruto || kilos || 0);
+    const wastePercent = Number((seller ? line.desbasteVend : line.desbasteComp || line.desbasteVend) || 0);
+    const netKilos = enteredNetKilos || (grossKilos ? grossKilos * (1 - wastePercent / 100) : kilos);
+    acc.heads += Number(line.cabezas || 0);
+    acc.kilos += kilos;
+    acc.grossKilos += grossKilos;
+    acc.netKilos += netKilos;
+    acc.gross += Number((seller ? line.importeVend : line.importeComp || line.importeVend) || 0);
+    return acc;
+  }, { heads: 0, kilos: 0, grossKilos: 0, netKilos: 0, gross: 0 });
+  const grossKilos = lineTotals.grossKilos || lineTotals.kilos;
+  const netKilos = lineTotals.netKilos || lineTotals.kilos;
+  const wasteKilos = Math.max(0, grossKilos - netKilos);
+  const wastePercent = grossKilos ? wasteKilos / grossKilos * 100 : 0;
+  const liquidationConfirmed = operationSearchStatusInfo(operation).confirmed;
+  const liquidation = liquidationConfirmed
+    ? operation.draftData?.liquidacion || operation.liquidacion || {}
+    : {};
+  const gross = Number((seller ? liquidation.brutoVend : liquidation.brutoComp) || lineTotals.gross || operation.total || 0);
+  const invoiced = liquidationConfirmed ? Number(liquidation.importeFacturado || 0) : gross;
+  const provisionalIva = seller ? 0 : gross * BUYER_PROVISIONAL_IVA_RATE;
+  const iva = liquidationConfirmed ? Number((seller ? liquidation.ivaProd : liquidation.ivaComp) || 0) : provisionalIva;
+  const sellerAdjustment = (liquidation.efectivoProdTratamiento || operation.draftData?.efectivoProdTratamiento) === "AJUSTE_COMISION";
+  const cashAmount = seller ? liquidation.efectivoProd : liquidation.efectivoComp;
+  const cash = liquidationConfirmed && !(seller && sellerAdjustment) ? Number(cashAmount || 0) : 0;
+  const cashWithIva = seller && cash && liquidation.efectivoConIvaProd != null ? Number(liquidation.efectivoConIvaProd) : cash;
+  const settled = invoiced + cashWithIva;
+  const totalWithIva = settled + iva;
+  return {
+    ...lineTotals,
+    grossKilos,
+    netKilos,
+    wasteKilos,
+    wastePercent,
+    gross,
+    invoiced,
+    iva,
+    cash: cashWithIva,
+    settled,
+    totalWithIva,
+    difference: gross - invoiced - cash,
+    price: lineTotals.kilos ? gross / lineTotals.kilos : 0,
+    liquidationConfirmed
+  };
+}
+
+function buyerSummaryTotals(rows) {
+  return rows.reduce((acc, row) => {
+    const { metrics } = row;
+    acc.operations += 1;
+    acc.heads += metrics.heads;
+    acc.kilos += metrics.kilos;
+    acc.grossKilos += metrics.grossKilos;
+    acc.netKilos += metrics.netKilos;
+    acc.wasteKilos += metrics.wasteKilos;
+    acc.gross += metrics.gross;
+    acc.invoiced += metrics.invoiced;
+    acc.iva += metrics.iva;
+    acc.cash += metrics.cash;
+    acc.settled += metrics.settled;
+    acc.totalWithIva += metrics.totalWithIva;
+    acc.difference += metrics.difference;
+    acc.confirmedOperations += metrics.liquidationConfirmed ? 1 : 0;
+    acc.provisionalOperations += metrics.liquidationConfirmed ? 0 : 1;
+    return acc;
+  }, { operations: 0, heads: 0, kilos: 0, grossKilos: 0, netKilos: 0, wasteKilos: 0, gross: 0, invoiced: 0, iva: 0, cash: 0, settled: 0, totalWithIva: 0, difference: 0, confirmedOperations: 0, provisionalOperations: 0 });
+}
+
+function buyerSummaryWasteLabel(metrics) {
+  const grossKilos = Number(metrics?.grossKilos || 0);
+  const wasteKilos = Number(metrics?.wasteKilos || 0);
+  const percent = grossKilos ? wasteKilos / grossKilos * 100 : 0;
+  const numberOptions = { minimumFractionDigits: 0, maximumFractionDigits: 2 };
+  return `${wasteKilos.toLocaleString("es-AR", numberOptions)} kg (${percent.toLocaleString("es-AR", numberOptions)}%)`;
+}
+
+function selectedBuyerSummaryRows() {
+  return (state.buyerSummaryRows || []).filter((row) => row.selected);
+}
+
+function buyerSummaryGroups(rows, mode) {
+  const groups = new Map();
+  rows.forEach((row) => {
+    const date = mode === "FECHAS" ? operationSearchDate(row.operation) : null;
+    const label = mode === "FECHAS" ? formatDisplayDate(date) || "Sin fecha" : String(row.troop || "").trim() || "Sin identificar";
+    if (!groups.has(label)) groups.set(label, { label, items: [], order: date?.getTime() ?? Infinity });
+    groups.get(label).items.push(row);
+  });
+  return [...groups.values()]
+    .map((group) => ({ ...group, totals: buyerSummaryTotals(group.items) }))
+    .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label, "es", { numeric: true }));
+}
+
+function buyerSummaryDifferenceClass(value) {
+  return Math.abs(Number(value || 0)) <= 0.02 ? "buyer-summary-ok" : "buyer-summary-warning";
+}
+
+function renderBuyerSummary() {
+  const side = $("#buyer-summary-side").value;
+  const mode = $("#buyer-summary-mode").value;
+  const counterpart = side === "vendedor" ? "comprador" : "vendedor";
+  const counterpartLabel = side === "vendedor" ? "Comprador / consignataria" : "Vendedor";
+  $("#buyer-summary-client").placeholder = `Buscar ${side}`;
+  $("#buyer-summary-kilos-label").textContent = `Kilos ${side}`;
+  $("#buyer-summary-counterpart-label").textContent = counterpartLabel;
+  $("#buyer-summary-gross-label").textContent = `Importe ${side}`;
+  $("#buyer-summary-total-label").textContent = `Total ${side} con IVA`;
+  $("#buyer-summary-group-total-label").textContent = `Total ${side}`;
+  $("#buyer-summary-print").textContent = `PDF ${side}`;
+  const rows = state.buyerSummaryRows || [];
+  const selected = selectedBuyerSummaryRows();
+  const totals = buyerSummaryTotals(selected);
+  $("#buyer-summary-body").innerHTML = rows.length
+    ? rows.map((row) => {
+        const operation = row.operation;
+        const metrics = row.metrics;
+        return `<tr class="${buyerSummaryDifferenceClass(metrics.difference)}">
+          <td><input type="checkbox" data-buyer-summary-select="${escapeHtml(operation.id)}" ${row.selected ? "checked" : ""}></td>
+          <td>${mode === "FECHAS" ? escapeHtml(row.troop) : `<input class="buyer-summary-troop-input" data-buyer-summary-troop="${escapeHtml(operation.id)}" value="${escapeHtml(row.troop)}" aria-label="Tropa de ${escapeHtml(operation.id)}">`}</td>
+          <td>${escapeHtml(operation.id || "-")}</td>
+          <td>${escapeHtml(operation.fecha || operation.draftData?.fecha || "-")}</td>
+          <td>${escapeHtml(buyerSummaryParty(operation, counterpart, true) || "-")}</td>
+          <td>${plainNumberValue(metrics.heads)}</td>
+          <td>${plainNumberValue(metrics.grossKilos)} kgs</td>
+          <td>${buyerSummaryWasteLabel(metrics)}</td>
+          <td>${plainNumberValue(metrics.netKilos)} kgs</td>
+          <td>${moneyValue(metrics.price)}</td>
+          <td>${moneyValue(metrics.gross)}</td>
+          <td>${moneyValue(metrics.invoiced)}</td>
+          <td>${moneyValue(metrics.iva)}</td>
+          <td>${moneyValue(metrics.cash)}</td>
+          <td>${moneyValue(metrics.totalWithIva)}</td>
+          <td class="${buyerSummaryDifferenceClass(metrics.difference)}">${moneyValue(metrics.difference)}</td>
+        </tr>`;
+      }).join("")
+    : `<tr><td colspan="16">Busque un ${side} para seleccionar las operaciones.</td></tr>`;
+  renderBuyerSummaryGroups(selected, mode);
+  $("#buyer-summary-count").textContent = totals.operations;
+  $("#buyer-summary-heads").textContent = plainNumberValue(totals.heads);
+  $("#buyer-summary-kilos").textContent = `${plainNumberValue(totals.netKilos)} kgs`;
+  $("#buyer-summary-gross").textContent = moneyValue(totals.gross);
+  $("#buyer-summary-settled").textContent = moneyValue(totals.settled);
+  $("#buyer-summary-difference").textContent = moneyValue(totals.difference);
+  $("#buyer-summary-difference").className = buyerSummaryDifferenceClass(totals.difference);
+  $("#buyer-summary-print").disabled = !selected.length;
+}
+
+function renderBuyerSummaryGroups(rows = selectedBuyerSummaryRows(), mode = $("#buyer-summary-mode").value) {
+  const groups = buyerSummaryGroups(rows, mode);
+  $("#buyer-summary-group-title").textContent = mode === "FECHAS" ? "Control por fecha" : "Control por tropa";
+  $("#buyer-summary-group-label").textContent = mode === "FECHAS" ? "Fecha" : "Tropa";
+  $("#buyer-summary-groups-body").innerHTML = groups.length
+    ? groups.map((group) => `<tr class="${buyerSummaryDifferenceClass(group.totals.difference)}">
+        <td>${escapeHtml(group.label)}</td>
+        <td>${group.totals.operations}</td>
+        <td>${plainNumberValue(group.totals.heads)}</td>
+        <td>${plainNumberValue(group.totals.grossKilos)} kgs</td>
+        <td>${buyerSummaryWasteLabel(group.totals)}</td>
+        <td>${plainNumberValue(group.totals.netKilos)} kgs</td>
+        <td>${moneyValue(group.totals.kilos ? group.totals.gross / group.totals.kilos : 0)}</td>
+        <td>${moneyValue(group.totals.gross)}</td>
+        <td>${moneyValue(group.totals.invoiced)}</td>
+        <td>${moneyValue(group.totals.iva)}</td>
+        <td>${moneyValue(group.totals.cash)}</td>
+        <td>${moneyValue(group.totals.totalWithIva)}</td>
+        <td class="${buyerSummaryDifferenceClass(group.totals.difference)}">${moneyValue(group.totals.difference)}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="13">Sin operaciones seleccionadas.</td></tr>`;
+}
+
+const buyerSummaryFilterIds = ["side", "client", "from", "to"];
+
+async function loadBuyerSummaryOperations() {
+  const readFilters = () => buyerSummaryFilterIds.map((id) => $(`#buyer-summary-${id}`).value);
+  const initial = readFilters();
+  const [side, clientText, fromText, toText] = initial;
+  const filtersChanged = () => readFilters().some((value, i) => value !== initial[i]);
+  const client = normalizeSearch(clientText);
+  const message = $("#buyer-summary-message");
+  if (!client) {
+    message.textContent = `Ingrese el ${side} para buscar sus operaciones.`;
+    message.className = "form-message error";
+    return;
+  }
+  const from = parseInputDate(fromText);
+  const to = parseInputDate(toText);
+  const filters = { side, client, from: from && dateOnly(from), to: to && dateOnly(to) };
+  const button = $("#buyer-summary-load");
+  button.disabled = true;
+  state.buyerSummaryRows = [];
+  renderBuyerSummary();
+  button.textContent = "Buscando...";
+  message.textContent = "Leyendo las planillas cargadas...";
+  message.className = "form-message";
+  try {
+    const candidates = state.operaciones.filter((operation) => buyerSummaryMatches(operation, filters));
+    const details = await Promise.all(candidates.map((operation) =>
+      fetchJson(`/api/operaciones/${encodeURIComponent(operation.id)}`)
+        .then((response) => ({ ...operation, ...(response.item || {}) }))
+        .catch(() => operation)
+    ));
+    if (filtersChanged()) return;
+    state.buyerSummaryRows = details.filter((operation) => buyerSummaryMatches(operation, filters))
+      .map((operation) => ({ operation, metrics: buyerSummaryMetrics(operation, side), selected: true, troop: "1" }))
+      .sort((a, b) => (operationSearchDate(a.operation)?.getTime() || 0) - (operationSearchDate(b.operation)?.getTime() || 0));
+    renderBuyerSummary();
+    message.textContent = state.buyerSummaryRows.length
+      ? `${state.buyerSummaryRows.length} operacion/es encontradas.`
+      : `No se encontraron operaciones del ${side} en ese periodo.`;
+    message.className = `form-message ${state.buyerSummaryRows.length ? "ok" : ""}`.trim();
+  } catch (error) {
+    if (filtersChanged()) return;
+    message.textContent = error.message;
+    message.className = "form-message error";
+  } finally {
+    button.disabled = false;
+    button.textContent = "Buscar operaciones";
+  }
+}
+
+function buyerSummaryCounterpartGroups(rows, counterpart) {
+  const groups = new Map();
+  rows.forEach((row) => {
+    const name = buyerSummaryParty(row.operation, counterpart, true) || `Sin ${counterpart}`;
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(row);
+  });
+  return Array.from(groups.entries())
+    .map(([name, items]) => ({ name, totals: buyerSummaryTotals(items) }))
+    .sort((a, b) => a.name.localeCompare(b.name, "es"));
+}
+
+function printBuyerSummary() {
+  const rows = selectedBuyerSummaryRows();
+  if (!rows.length) return;
+  const mode = $("#buyer-summary-mode").value;
+  const side = $("#buyer-summary-side").value;
+  const seller = side === "vendedor";
+  const counterpart = seller ? "comprador" : "vendedor";
+  const counterpartLabel = seller ? "Comprador / consignataria" : "Vendedor";
+  const groupTitle = (group) => mode === "FECHAS" ? group.label : `Tropa ${group.label}`;
+  const groups = buyerSummaryGroups(rows, mode);
+  const counterpartGroups = buyerSummaryCounterpartGroups(rows, counterpart);
+  const totals = buyerSummaryTotals(rows);
+  const client = $("#buyer-summary-client").value.trim() || buyerSummaryParty(rows[0].operation, side) || (seller ? "Vendedor" : "Comprador");
+  const sellerNote = seller
+    ? "Importes comerciales antes de descuentos, no equivalen al saldo pendiente. " + (totals.provisionalOperations
+        ? "Para las operaciones sin liquidacion, el importe se presenta como facturado provisorio, sin estimar IVA ni efectivo." : "")
+    : "";
+  const period = [$("#buyer-summary-from").value, $("#buyer-summary-to").value].filter(Boolean).join(" a ") || "Periodo seleccionado";
+  const operationRows = (items) => items.map((row) => {
+    const operation = row.operation;
+    const metrics = row.metrics;
+    return `<tr><td>${escapeHtml(operation.id || "-")}${seller && !metrics.liquidationConfirmed ? " (provisoria)" : ""}</td><td>${escapeHtml(operation.fecha || operation.draftData?.fecha || "-")}</td><td>${escapeHtml(buyerSummaryParty(operation, counterpart, true) || "-")}</td><td class="amount">${plainNumberValue(metrics.heads)}</td><td class="amount">${plainNumberValue(metrics.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(metrics)}</td><td class="amount">${plainNumberValue(metrics.netKilos)}</td><td class="amount">${moneyValue(metrics.price)}</td><td class="amount">${moneyValue(metrics.gross)}</td><td class="amount">${moneyValue(metrics.invoiced)}</td><td class="amount">${moneyValue(metrics.iva)}</td><td class="amount">${moneyValue(metrics.cash)}</td><td class="amount">${moneyValue(metrics.totalWithIva)}</td></tr>`;
+  }).join("");
+  const groupSections = groups.map((group) => `<section><h2>${escapeHtml(groupTitle(group))}</h2><table><thead><tr><th>Operacion</th><th>Fecha</th><th>${counterpartLabel}</th><th>Cabezas</th><th>Kg brutos</th><th>Desbaste</th><th>Kg netos</th><th>Precio prom.</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total ${side}</th></tr></thead><tbody>${operationRows(group.items)}<tr class="total"><td colspan="3">Total ${escapeHtml(groupTitle(group))}</td><td class="amount">${plainNumberValue(group.totals.heads)}</td><td class="amount">${plainNumberValue(group.totals.grossKilos)}</td><td class="amount">${buyerSummaryWasteLabel(group.totals)}</td><td class="amount">${plainNumberValue(group.totals.netKilos)}</td><td class="amount">${moneyValue(group.totals.kilos ? group.totals.gross / group.totals.kilos : 0)}</td><td class="amount">${moneyValue(group.totals.gross)}</td><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount">${moneyValue(group.totals.totalWithIva)}</td></tr></tbody></table></section>`).join("");
+  const provisionalSections = groups.map((group) => {
+    const groupAverage = group.totals.heads ? group.totals.netKilos / group.totals.heads : 0;
+    const groupPrice = group.totals.kilos ? group.totals.gross / group.totals.kilos : 0;
+    const operationIds = group.items.map((row) => row.operation.id).filter(Boolean).join(" / ");
+    const settlementTitle = group.totals.provisionalOperations
+      ? group.totals.confirmedOperations
+        ? "Composicion combinada: provisoria y confirmada"
+        : "Composicion provisoria - 100% facturado"
+      : "Composicion segun liquidaciones confirmadas";
+    const settlementNote = group.totals.provisionalOperations
+      ? seller ? `<p class="muted">En las operaciones sin liquidacion, el importe es provisorio y no incluye una estimacion de IVA ni de efectivo.</p>` : `<p class="muted">En las operaciones sin liquidacion confirmada se calcula provisoriamente todo facturado, IVA ${plainNumberValue(BUYER_PROVISIONAL_IVA_RATE * 100)}% y efectivo $ 0,00. Al confirmar cada liquidacion, esta composicion se actualiza automaticamente.</p>`
+      : "";
+    const settlement = `<h3>${settlementTitle}</h3><table class="compact"><thead><tr><th>Facturado neto</th><th>IVA</th><th>Efectivo</th><th>${seller ? "Total antes de descuentos" : "Total a abonar"}</th></tr></thead><tbody><tr><td class="amount">${moneyValue(group.totals.invoiced)}</td><td class="amount">${moneyValue(group.totals.iva)}</td><td class="amount">${moneyValue(group.totals.cash)}</td><td class="amount total">${moneyValue(group.totals.totalWithIva)}</td></tr></tbody></table>${settlementNote}`;
+    return `<section class="provisional-sheet"><h2>Tropa ${escapeHtml(group.label)}</h2><p class="muted">Operaciones incluidas: ${escapeHtml(operationIds || plainNumberValue(group.totals.operations))}</p><div class="provisional-total"><div><span>Animales</span><strong>${plainNumberValue(group.totals.heads)}</strong></div><div><span>Kilos brutos totales</span><strong>${plainNumberValue(group.totals.grossKilos)} kg</strong></div><div><span>Desbaste</span><strong>${buyerSummaryWasteLabel(group.totals)}</strong></div><div><span>Kilos netos</span><strong>${plainNumberValue(group.totals.netKilos)} kg</strong></div><div><span>Promedio neto</span><strong>${plainNumberValue(groupAverage)} kg/cab</strong></div><div><span>Precio ${side}</span><strong>${moneyValue(groupPrice)} / kg</strong></div><div class="main"><span>Importe total de la hacienda</span><strong>${moneyValue(group.totals.gross)}</strong></div></div>${settlement}</section>`;
+  }).join("");
+  const counterpartRows = counterpartGroups.map((party) => `<tr><td>${escapeHtml(party.name)}</td><td class="amount">${plainNumberValue(party.totals.heads)}</td><td class="amount">${plainNumberValue(party.totals.kilos)}</td><td class="amount">${moneyValue(party.totals.gross)}</td><td class="amount">${moneyValue(party.totals.invoiced)}</td><td class="amount">${moneyValue(party.totals.iva)}</td><td class="amount">${moneyValue(party.totals.cash)}</td><td class="amount">${moneyValue(party.totals.totalWithIva)}</td></tr>`).join("");
+  const consolidated = `<section><h2>Composicion consolidada</h2><table><thead><tr><th>${seller ? counterpartLabel : "Vendedor / beneficiario"}</th><th>Cabezas</th><th>Kilos</th><th>Importe base</th><th>Facturado</th><th>IVA</th><th>Efectivo</th><th>Total ${side}</th></tr></thead><tbody>${counterpartRows}<tr class="total"><td>Total general</td><td class="amount">${plainNumberValue(totals.heads)}</td><td class="amount">${plainNumberValue(totals.kilos)}</td><td class="amount">${moneyValue(totals.gross)}</td><td class="amount">${moneyValue(totals.invoiced)}</td><td class="amount">${moneyValue(totals.iva)}</td><td class="amount">${moneyValue(totals.cash)}</td><td class="amount">${moneyValue(totals.totalWithIva)}</td></tr></tbody></table></section>`;
+  const popup = window.open("", "_blank", "width=1250,height=850");
+  if (!popup) return;
+  const filename = safePdfTitle(`Resumen_${side}`, client, new Date().toISOString().slice(0, 10));
+  popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(filename)}</title><style>
+    body{font-family:Arial,sans-serif;margin:9mm;color:#173632;font-size:9px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #173632;padding-bottom:7px}header img{width:68px;height:68px;object-fit:contain;background:#173632;border-radius:5px;padding:4px}h1{font-size:18px;margin:0 0 4px}h2{font-size:11px;margin:12px 0 4px;text-transform:uppercase}h3{font-size:10px;margin:10px 0 4px}.muted{color:#52706b;margin:2px 0}.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:9px 0}.box{border:1px solid #cbd7d4;background:#edf3f1;padding:6px}.box span,.provisional-total span{display:block;color:#52706b;font-size:8px;text-transform:uppercase}.box strong,.provisional-total strong{display:block;font-size:14px;margin-top:3px}.provisional-sheet{border-top:2px solid #173632;margin-top:12px;padding-top:4px}.provisional-total{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:7px 0 9px}.provisional-total>div{border:1px solid #cbd7d4;background:#edf3f1;padding:8px}.provisional-total .main{background:#e8f2ee;border-color:#52706b;grid-column:span 2}.provisional-total .main strong{font-size:16px}table{width:100%;border-collapse:collapse;margin-top:4px;font-size:8px}table.compact{max-width:760px}th,td{border:1px solid #cbd7d4;padding:3px;text-align:left;vertical-align:top}th{background:#edf3f1}.amount{text-align:right;white-space:nowrap}.total{font-weight:700;background:#edf3f1}.buyer-summary-ok{color:#087a55;font-weight:700}.buyer-summary-warning{color:#a1261c;font-weight:700}.control{border:2px solid #173632;padding:8px;margin-top:12px;display:flex;justify-content:space-between;align-items:center}.control strong{font-size:17px}.note{margin-top:10px;color:#52706b;font-size:8px}.actions{margin-top:14px}@media print{@page{size:A4 landscape;margin:7mm}body{margin:0}.actions{display:none}section{break-inside:avoid}tr{break-inside:avoid}}
+  </style></head><body><header><div><h1>${mode === "PROVISORIA" ? `Planilla provisoria para ${side}` : `Resumen de operaciones para ${side}`}</h1><p><strong>${escapeHtml(client)}</strong></p><p class="muted">${escapeHtml(period)} | Emitido ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div><img src="${window.location.origin}/logo-espinosa-blanco.png"></header><div class="summary"><div class="box"><span>Operaciones</span><strong>${totals.operations}</strong></div><div class="box"><span>Cabezas</span><strong>${plainNumberValue(totals.heads)}</strong></div><div class="box"><span>Kilos</span><strong>${plainNumberValue(totals.kilos)}</strong></div><div class="box"><span>Importe base</span><strong>${moneyValue(totals.gross)}</strong></div></div>${mode === "PROVISORIA" ? provisionalSections : mode !== "TOTAL" ? groupSections : ""}${["PROVISORIA", "TROPAS", "FECHAS"].includes(mode) ? "" : consolidated}<p class="note">${seller ? sellerNote : mode === "PROVISORIA" ? "Planilla provisoria sujeta a las liquidaciones y comprobantes definitivos. Los importes se presentan consolidados por tropa y no exponen controles internos." : "El IVA se informa por separado y se suma al total financiero del comprador. El documento no incluye controles ni diferencias de uso interno."}</p><div class="actions"><button type="button" data-print-popup>Imprimir / guardar PDF</button></div></body></html>`);
+  finishPrintPopup(popup);
+  popup.focus();
 }
 
 function movementDateForRealCommission(movement) {
@@ -5440,6 +6086,13 @@ function isPriceDifferenceCommissionAdjustment(movement) {
   return String(movement?.tipoAjuste || "").toUpperCase() === "DIFERENCIA_PRECIO_COMISION";
 }
 
+function isCurrentAccountCashBalance(movement) {
+  const origin = String(movement.origen || "").toUpperCase();
+  const concept = normalizeSearch(movement.concepto);
+  return ["OPERACION", "EXTERNO"].includes(origin) && !movement.paymentId && !movement.tipoAjuste
+    && /\befectivo\b/.test(concept) && !/\bcomision(?:es)?\b/.test(concept);
+}
+
 function commissionPriceAdjustmentBreakdownRow(movement, colspan = 9) {
   if (String(movement?.tipoDesglose || "").toUpperCase() !== "COMISION_VENDEDOR_TOTAL") return "";
   const total = Number(movement.comisionTotal || movement.importe || 0);
@@ -5506,8 +6159,31 @@ function getExactCurrentAccountCommissionist(query) {
 
 function movementConsigneeKey(movement) {
   const isConsigneeOwnMovement = String(movement.origen || "").toUpperCase() === "CONSIGNATARIA";
-  if (!movement.consignatariaCuenta && !isConsigneeOwnMovement) return "";
+  if (!movement.consignatariaCuenta && !isConsigneeOwnMovement && !isConsigneeLinkedPending(movement)) return "";
   return normalizeSearch(movement.consignataria || movement.cliente);
+}
+
+function isConsigneeBuyerReceivable(movement) {
+  const origin = String(movement.origen || "").toUpperCase();
+  const status = String(movement.estado || "").toUpperCase();
+  const settledParty = String(movement.parteLiquidadaVencimiento || "").toUpperCase();
+  const amount = pendingSignedAmount(movement);
+  const operationType = normalizeSearch(movement.tipoOperacion);
+  return Boolean(movement.operacion && movement.consignataria && movement.comprador && !movement.paymentId && !movement.tipoAjuste)
+    && (operationType.includes("consignada") || operationType.includes("anticipada"))
+    && (origin === "OPERACION" || origin === "FACTURACION_PARCIAL")
+    && (status === "PENDIENTE" || status === "PARCIAL")
+    && amount > 0 && normalizeSearch(movement.cliente) === normalizeSearch(movement.comprador)
+    && (movement.consignatariaCuenta || settledParty === "VENDEDOR");
+}
+
+function isConsigneeLinkedPending(movement) {
+  return !movement.consignatariaCuenta && isConsigneeBuyerReceivable(movement);
+}
+
+function consigneeBuyerReceivableTotal(rows) {
+  return rows.reduce((total, movement) => total
+    + (isConsigneeBuyerReceivable(movement) ? Math.round(pendingSignedAmount(movement) * 100) : 0), 0) / 100;
 }
 
 function isConsigneeOwnCharge(movement) {
@@ -5519,7 +6195,9 @@ function isConsigneeInformationalDue(movement) {
 }
 
 function isCommissionPendingMovement(movement, viewMode = "CLIENTE") {
-  if (viewMode === "CONSIGNATARIA") return isConsigneeOwnCharge(movement) || Boolean(movementCommissionistAccountKey(movement));
+  if (viewMode === "CONSIGNATARIA") {
+    return !isConsigneeBuyerReceivable(movement) && (isConsigneeOwnCharge(movement) || Boolean(movementCommissionistAccountKey(movement)));
+  }
   if (viewMode === "COMISIONISTA") {
     if (isCommissionistSourceOperation(movement)) return !isCommissionistSourceLiquidated(movement);
     return Boolean(commissionistDetailFromObservation(movement?.observacion));
@@ -5676,6 +6354,9 @@ function currentAccountConceptText(movement, viewMode) {
   if (isConsigneeOwnCharge(movement)) {
     return `Comision / diferencia pendiente de Gonzalo Espinosa${movement.contraparte ? ` - por ${movement.contraparte}` : ""}${invoiceSuffix}`;
   }
+  if (isConsigneeBuyerReceivable(movement)) {
+    return `A recibir via consignataria - ${movement.concepto || "-"}`;
+  }
   if (isConsigneeInformationalDue(movement)) {
     const action = Number(movement.importe || 0) < 0 ? "La consignataria debe pagar a" : "La consignataria debe cobrar de";
     return `${action} ${movement.cliente || "-"} - ${movement.concepto || "-"}${invoiceSuffix}`;
@@ -5758,9 +6439,16 @@ function currentAccountMovementStatusFilterValue(movement, viewMode) {
   return String(movement.estado || "").toUpperCase();
 }
 
+function matchesCurrentAccountMovementStatus(movement, viewMode, filter) {
+  if (filter === "TODOS") return true;
+  const status = currentAccountMovementStatusFilterValue(movement, viewMode);
+  return status === filter || (filter === "PENDIENTE" && status === "PARCIAL");
+}
+
 function currentAccountBalanceMovements(movements, viewMode) {
   if (viewMode === "CONSIGNATARIA") {
     return (movements || [])
+      .filter((movement) => !isConsigneeBuyerReceivable(movement))
       .filter((movement) => !movement.facturaComisionId && !movement.facturaComision)
       .filter((movement) => isConsigneeOwnCharge(movement) || movementCommissionistAccountKey(movement));
   }
@@ -5792,8 +6480,9 @@ function matchesCurrentAccountCommissionistSearch(movement, words, exactCommissi
   const commissionist = movementCommissionistAccountKey(movement);
   if (exactCommissionist) return commissionist === exactCommissionist;
   if (!words.length) return Boolean(commissionist);
+  if (!commissionist) return false;
   const detail = commissionistDetailFromObservation(movement.observacion);
-  const haystack = normalizeSearch(`${detail?.comisionista || ""} ${movement.comisionista || ""} ${movement.cliente || ""} ${movement.comprobante || ""} ${movement.concepto || ""}`);
+  const haystack = normalizeSearch(`${commissionist} ${detail?.comisionista || ""} ${movement.comisionista || ""}`);
   return words.every((word) => haystack.includes(word));
 }
 
@@ -5835,8 +6524,13 @@ function currentAccountKeywordText(movement) {
 
 function matchesCurrentAccountKeyword(movement, words) {
   if (!words?.length) return true;
+  const headsIndex = words.findIndex((word, index) => /^\d+$/.test(word) && /^(?:cabezas?|animales|animal|cab\.?)$/.test(words[index + 1] || ""));
+  if (headsIndex !== -1) {
+    const heads = currentAccountOperationHeads(movement);
+    if (!heads || heads !== Number(words[headsIndex])) return false;
+  }
   const haystack = currentAccountKeywordText(movement);
-  return words.every((word) => haystack.includes(word));
+  return words.every((word, index) => (headsIndex !== -1 && (index === headsIndex || index === headsIndex + 1)) || haystack.includes(word));
 }
 
 function currentAccountOperationType(movement) {
@@ -5988,7 +6682,9 @@ function externalMovementActions(movement) {
 
 function currentAccountQuickPaymentButton(movement) {
   if (!movement || movement.paymentId) return "";
-  if (($("#cc-view-mode")?.value || "") === "COMISIONISTA" && isCommissionistSourceOperation(movement)) return "";
+  const viewMode = $("#cc-view-mode")?.value || "";
+  if (viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement)) return "";
+  if (viewMode === "CONSIGNATARIA" && isConsigneeLinkedPending(movement)) return "";
   const status = String(movement.estado || "").toUpperCase();
   if (status === "IMPUTADO" || status === "ANULADO") return "";
   const amount = pendingSignedAmount(movement);
@@ -6031,8 +6727,16 @@ function renderAssociatedAccountBalances({ viewMode, words, exactClient, associa
     return;
   }
   const groups = new Map();
+  const addBalance = ({ client, account, origin, amount }) => {
+    if (!Number(amount)) return;
+    const key = [normalizeSearch(client), normalizeSearch(account), normalizeSearch(origin)].join("|");
+    const row = groups.get(key) || { client, account, origin, balance: 0 };
+    row.balance += Number(amount);
+    groups.set(key, row);
+  };
   (state.cuenta?.movimientos || [])
     .filter((movement) => String(movement.estado || "").toUpperCase() !== "ANULADO")
+    .filter((movement) => !movement.paymentId)
     .filter((movement) => movement.cuentaAsociada || movement.tipoOrigen)
     .filter((movement) => matchesCurrentAccountClientSearch(movement, words, exactClient))
     .filter((movement) => !associatedAccountFilter || normalizeSearch(movement.cuentaAsociada || "").includes(associatedAccountFilter))
@@ -6041,10 +6745,24 @@ function renderAssociatedAccountBalances({ viewMode, words, exactClient, associa
       const client = movement.cliente || "Sin cliente";
       const account = movement.cuentaAsociada || "Sin cuenta informada";
       const origin = movement.tipoOrigen || "Sin origen informado";
-      const key = [normalizeSearch(client), normalizeSearch(account), normalizeSearch(origin)].join("|");
-      const row = groups.get(key) || { client, account, origin, balance: 0 };
-      row.balance += Number(movement.importe || 0);
-      groups.set(key, row);
+      addBalance({ client, account, origin, amount: signedPendingAmount(movement) });
+    });
+  (state.cuenta?.pagos || [])
+    .filter((payment) => !payment.anulado && Number(payment.saldoFavor || 0) > 0.01)
+    .filter((payment) => payment.cuentaAsociada || payment.tipoOrigen)
+    .filter((payment) => matchesCurrentAccountClientSearch(payment, words, exactClient))
+    .filter((payment) => !associatedAccountFilter || normalizeSearch(payment.cuentaAsociada || "").includes(associatedAccountFilter))
+    .filter((payment) => !originTypeFilter || normalizeSearch(payment.tipoOrigen || "").includes(originTypeFilter))
+    .forEach((payment) => {
+      const type = String(payment.tipo || "").toUpperCase();
+      const sign = type === "PAGO" ? 1 : type === "COBRO" ? -1 : 0;
+      if (!sign) return;
+      addBalance({
+        client: payment.cliente || "Sin cliente",
+        account: payment.cuentaAsociada || "Sin cuenta informada",
+        origin: payment.tipoOrigen || "Sin origen informado",
+        amount: sign * Math.abs(Number(payment.saldoFavor || 0))
+      });
     });
   const rows = [...groups.values()]
     .filter((row) => Math.abs(row.balance) > 0.01)
@@ -6073,7 +6791,14 @@ function renderCuentaCorriente() {
   const keywordWords = normalizeSearch($("#cc-keyword-filter")?.value || "").split(" ").filter(Boolean);
   const viewMode = $("#cc-view-mode").value;
   const statusFilter = $("#cc-status-filter").value;
-  const conceptFilter = $("#cc-concept-filter").value;
+  const conceptSelect = $("#cc-concept-filter");
+  const buyerReceivableOption = conceptSelect.querySelector('option[value="COBRO_CONSIGNATARIA"]');
+  buyerReceivableOption.hidden = buyerReceivableOption.disabled = viewMode !== "CONSIGNATARIA";
+  if (buyerReceivableOption.disabled && conceptSelect.value === "COBRO_CONSIGNATARIA") conceptSelect.value = "TODOS";
+  const conceptFilter = conceptSelect.value;
+  const cashOnly = $("#cc-due-cash-only");
+  cashOnly.checked = conceptFilter === "EFECTIVO";
+  const dueStatus = $("#cc-due-period-status").value;
   const operationTypeFilter = $("#cc-operation-type-filter")?.value || "TODOS";
   const dueFilter = $("#cc-due-filter").value;
   const dateFrom = parseInputDate($("#cc-date-from").value);
@@ -6082,6 +6807,7 @@ function renderCuentaCorriente() {
   const originTypeFilter = normalizeSearch($("#cc-origin-type-filter")?.value || "");
   const duePanelRange = getCurrentAccountDuePanelRange();
   const words = query.split(" ").filter(Boolean);
+  renderCommissionCreditNotes(words);
   const exactClient = viewMode === "CLIENTE" ? getExactCurrentAccountClient(query) : "";
   const exactConsignee = viewMode === "CONSIGNATARIA" ? getExactCurrentAccountConsignee(query) : "";
   const exactCommissionist = viewMode === "COMISIONISTA" ? getExactCurrentAccountCommissionist(query) : "";
@@ -6093,7 +6819,9 @@ function renderCuentaCorriente() {
         ? matchesCurrentAccountCommissionistSearch(movement, words, exactCommissionist)
         : matchesCurrentAccountClientSearch(movement, words, exactClient);
     if (!matchesEntity) return false;
-    if (statusFilter !== "TODOS" && currentAccountMovementStatusFilterValue(movement, viewMode) !== statusFilter) return false;
+    if (!matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter)) return false;
+    if (conceptFilter === "COBRO_CONSIGNATARIA" && !isConsigneeBuyerReceivable(movement)) return false;
+    if (conceptFilter === "EFECTIVO" && !isCurrentAccountCashBalance(movement)) return false;
     if (conceptFilter === "COMISION") {
       const commissionistSource = viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
       if (!isCommissionPendingMovement(movement, viewMode) || (String(movement.estado || "").toUpperCase() === "IMPUTADO" && !commissionistSource)) return false;
@@ -6106,7 +6834,7 @@ function renderCuentaCorriente() {
     return matchesCurrentAccountDueFilter(movement, dueFilter);
   });
   const balanceMovements = currentAccountBalanceMovements(movements, viewMode);
-  const balance = viewMode === "CONSIGNATARIA" || viewMode === "COMISIONISTA"
+  const balance = statusFilter === "PENDIENTE" || viewMode === "CONSIGNATARIA" || viewMode === "COMISIONISTA"
     ? balanceMovements.reduce((sum, movement) => sum + pendingSignedAmount(movement), 0)
     : balanceMovements.reduce((sum, movement) => sum + Number(movement.importe || 0), 0);
   const selectedClient = words.length ? $("#cc-client-search").value.trim() : (viewMode === "CONSIGNATARIA" ? "Todas las consignatarias" : viewMode === "COMISIONISTA" ? "Todos los comisionistas" : "Todos");
@@ -6120,6 +6848,9 @@ function renderCuentaCorriente() {
       : "Saldo";
   $("#cc-selected-balance").textContent = moneyValue(balance);
   $("#cc-selected-balance").className = amountClass(balance);
+  $("#cc-selected-balance").parentElement.hidden = conceptFilter === "COBRO_CONSIGNATARIA";
+  $("#cc-consignee-receivable-card").hidden = viewMode !== "CONSIGNATARIA" || conceptFilter === "COMISION";
+  $("#cc-consignee-receivable-total").textContent = moneyValue(consigneeBuyerReceivableTotal(movements));
   $("#cc-selected-count").textContent = movements.length;
   renderAssociatedAccountBalances({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
   renderClientFundsSummary(viewMode === "CLIENTE" ? exactClient : "");
@@ -6154,32 +6885,40 @@ function renderCuentaCorriente() {
   renderClientCommissionInvoicePanel(clientCommissionInvoiceRows(words, exactClient));
   $("#cc-due-title").textContent = viewMode === "CONSIGNATARIA" ? "Vencimientos de clientes y comisiones" : "Vencimientos pendientes";
   $("#cc-due-subtitle").textContent = viewMode === "CONSIGNATARIA"
-    ? "Incluye vencimientos informativos entre la consignataria y tus clientes, y comisiones pendientes a cobrar."
+    ? "Incluye vencimientos vinculados como informativos, separados de las comisiones pendientes."
     : "Ordenados por fecha de vencimiento.";
 
   const imputationsByMovement = currentAccountImputationsByMovement();
-  $("#cc-movements-body").innerHTML = movements.length
+  const operationsLayout = viewMode === "CLIENTE" && $("#cc-account-layout").value === "OPERACIONES";
+  $("#cc-layout-toolbar").hidden = viewMode !== "CLIENTE";
+  $("#cc-movement-list").hidden = operationsLayout;
+  $("#cc-operation-list").hidden = !operationsLayout;
+  if (operationsLayout) {
+    renderCurrentAccountOperationList(movements, allMovements, words);
+  }
+  $("#cc-movements-body").innerHTML = operationsLayout ? "" : movements.length
     ? movements.slice(0, 200).map((movement) => {
         const detail = commissionistDetailFromObservation(movement.observacion);
         const payment = movement.paymentId
           ? (state.cuenta.pagos || []).find((item) => item.id === movement.paymentId)
           : null;
         const baseActions = movement.paymentId
-          ? `<button type="button" class="small-button" data-cc-payment-receipt="${escapeHtml(movement.paymentId)}">Ver comprobante</button> <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${movement.estado === "ANULADO" ? "" : ` <button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
+          ? `${currentAccountReceiptViewButtons(payment || { id: movement.paymentId })} <button type="button" class="small-button" data-cc-payment-print="${escapeHtml(movement.paymentId)}">Imprimir/PDF</button>${payment?.rectificacion || movement.estado === "ANULADO" ? "" : ` ${payment?.tipo === "PAGO" && payment.instrumentos?.some(canReplaceCurrentAccountCheque) ? `<button type="button" class="small-button" data-cc-replace-cheques="${escapeHtml(movement.paymentId)}">Rectificar e-cheqs</button> ` : ""}<button type="button" class="small-button danger-button" data-cc-payment-cancel="${escapeHtml(movement.paymentId)}">Anular</button>`}`
           : movement.operacion
             ? `<button type="button" class="small-button" data-cc-operation-report="${escapeHtml(movement.operacion)}">Ver comprobante</button>`
             : externalMovementActions(movement);
         const quickAction = currentAccountQuickPaymentButton(movement);
-        const amountDisplay = currentAccountMovementAmountForDisplay(movement, payment);
+        const amountDisplay = currentAccountScreenAmountForDisplay(movement, payment, viewMode);
         const imputationRows = currentAccountImputationRowsHtml(movement, imputationsByMovement.get(String(movement.id)) || [], 9);
         return `
         <tr class="${isCashMovement(movement) ? "movement-cash" : ""} ${isPriceDifferenceCommissionAdjustment(movement) ? "movement-adjustment" : ""} ${movement.estado === "ANULADO" ? "movement-cancelled" : ""}">
           <td>${escapeHtml(movement.fecha || "-")}</td>
           <td>${escapeHtml(movement.vencimiento || "-")}</td>
           <td>${escapeHtml(movement.cliente || "-")}</td>
-          <td>${escapeHtml(currentAccountMovementConceptForDisplay(movement, payment))}</td>
+          <td>${escapeHtml(viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)
+            ? currentAccountConceptText(movement, viewMode) : currentAccountMovementConceptForDisplay(movement, payment))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
-          <td>${escapeHtml(movement.operacion || "-")}</td>
+          <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${escapeHtml(currentAccountMovementStatusForDisplay(movement, viewMode))}</td>
           <td>${quickAction}${quickAction && baseActions ? " " : ""}${baseActions}${documentActionButtons(movement)}</td>
@@ -6200,7 +6939,7 @@ function renderCuentaCorriente() {
       if (Math.abs(Number(movement.importeComision || 0)) <= 0.01) return false;
     } else {
       if (Math.abs(signedPendingAmount(movement)) <= 0.01) return false;
-      if (movement.paymentId) return false;
+      if (movement.paymentId || ["IMPUTADO", "ANULADO"].includes(movement.estado)) return false;
     }
     const matchesEntity = viewMode === "CONSIGNATARIA"
       ? matchesCurrentAccountConsigneeSearch(movement, words, exactConsignee)
@@ -6208,30 +6947,39 @@ function renderCuentaCorriente() {
         ? matchesCurrentAccountCommissionistSearch(movement, words, exactCommissionist)
         : matchesCurrentAccountClientSearch(movement, words, exactClient);
     if (!matchesEntity) return false;
+    if (conceptFilter === "COBRO_CONSIGNATARIA" && (!isConsigneeBuyerReceivable(movement)
+      || !matchesCurrentAccountMovementStatus(movement, viewMode, statusFilter))) return false;
     if (conceptFilter === "COMISION" && !isCommissionPendingMovement(movement, viewMode)) return false;
+    if (conceptFilter === "EFECTIVO" && !isCurrentAccountCashBalance(movement)) return false;
     if (!matchesCurrentAccountOperationType(movement, operationTypeFilter)) return false;
     if (!matchesCurrentAccountKeyword(movement, keywordWords)) return false;
     if (associatedAccountFilter && !normalizeSearch(movement.cuentaAsociada || "").includes(associatedAccountFilter)) return false;
     if (originTypeFilter && !normalizeSearch(movement.tipoOrigen || "").includes(originTypeFilter)) return false;
-    if (!matchesCurrentAccountDateRange(movement, dateFrom, dateTo)) return false;
-    if (!dueDateInRange(movement, duePanelRange.from, duePanelRange.to)) return false;
-    return matchesCurrentAccountDueFilter(movement, dueFilter);
+    return matchesCurrentAccountDuePeriod(movement, duePanelRange, dueStatus);
   });
-  $("#cc-due-body").innerHTML = due.length
-    ? due.slice(0, 80).map((movement) => {
+  const shownDue = due.slice(0, 80);
+  state.currentAccountExport = {
+    movements, due, allMovements, viewMode, operationsLayout, words, selectedClient, balance, conceptFilter, dueStatus,
+    operationRange: { from: dateFrom, to: dateTo },
+    dueRange: duePanelRange
+  };
+  renderCurrentAccountDueSummary(due, shownDue.length, selectedClient, duePanelRange);
+  $("#cc-due-body").innerHTML = shownDue.length
+    ? shownDue.map((movement) => {
       const amountDisplay = currentAccountMovementAmountForDisplay(movement, null);
       return `
         <tr class="${isCashMovement(movement) ? "movement-cash" : ""} ${isPriceDifferenceCommissionAdjustment(movement) ? "movement-adjustment" : ""}">
-          <td>${escapeHtml(movement.vencimiento || "-")}</td>
+          <td>${escapeHtml(movement.vencimiento || "-")}${currentAccountDueIsOverdue(movement.vencimiento) ? '<br><small class="subtle">Vencido</small>' : ""}</td>
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(currentAccountConceptText(movement, viewMode))}</td>
           <td>${escapeHtml(movement.comprobante || "-")}</td>
+          <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${currentAccountQuickPaymentButton(movement)}${externalMovementActions(movement)}</td>
         </tr>
       `;
     }).join("")
-    : `<tr><td colspan="6">Sin vencimientos pendientes para esta busqueda.</td></tr>`;
+    : `<tr><td colspan="7">Sin vencimientos pendientes para esta busqueda.</td></tr>`;
 }
 
 function parseInputDate(value) {
@@ -6304,9 +7052,91 @@ function populateCommissionistClients() {
 }
 
 async function reloadCurrentAccount() {
-  state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen"));
+  state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen", { cache: "no-store" }));
   renderMetrics();
   renderCuentaCorriente();
+}
+
+async function refreshCurrentAccountView(event) {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  const status = $("#cc-refresh-status");
+  button.disabled = true;
+  status.textContent = "Actualizando...";
+  try {
+    await reloadCurrentAccount();
+    status.textContent = "Cuenta actualizada.";
+  } catch (error) {
+    status.textContent = `No se pudo actualizar: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderCommissionCreditNotes(words) {
+  const panel = $("#cc-commission-credit-panel");
+  const invoices = words.length ? (state.cuenta.commissionInvoices || []).filter((invoice) =>
+    words.every((word) => normalizeSearch(invoice.cliente).includes(word))
+    && (invoice.admiteNotaCredito || invoice.notasCredito?.length)
+  ) : [];
+  panel.hidden = !invoices.length;
+  if (!invoices.some((invoice) => String(invoice.id) === $("#cc-commission-credit-invoice").value)) {
+    $("#cc-commission-credit-form").hidden = true;
+  }
+  $("#cc-commission-credit-body").innerHTML = invoices.map((invoice) => `
+    <tr>
+      <td>${escapeHtml(invoice.cliente)}</td>
+      <td>${escapeHtml(invoice.numero)}</td>
+      <td>${escapeHtml(invoice.fecha)}</td>
+      <td>${moneyValue(invoice.total)}</td>
+      <td>${invoice.notasCredito.length ? `<details><summary>${moneyValue(invoice.importeNotasCredito)}</summary>
+        ${invoice.notasCredito.map((note) => `<div>${escapeHtml(note.numero)} &middot; ${escapeHtml(note.fecha)} &middot; ${moneyValue(note.importeAplicado)}${note.importeAplicado !== note.importe ? ` (emitido: ${moneyValue(note.importe)})` : ""}</div>`).join("")}</details>` : "-"}</td>
+      <td>${invoice.importeOtrasImputaciones == null ? "-" : moneyValue(invoice.importeOtrasImputaciones)}</td>
+      <td><strong>${invoice.saldoPendiente == null ? "-" : moneyValue(invoice.saldoPendiente)}</strong></td>
+      <td>${state.usuario?.rol === "ADMIN" && invoice.saldoPendiente > 0 ? `<button type="button" class="small-button" data-commission-credit-invoice="${escapeHtml(invoice.id)}">Aplicar NC</button>` : ""}</td>
+    </tr>`).join("");
+}
+
+function openCommissionCreditNote(invoiceId) {
+  const invoice = (state.cuenta?.commissionInvoices || []).find((item) => String(item.id) === invoiceId);
+  if (!invoice?.saldoPendiente) return;
+  const form = $("#cc-commission-credit-form");
+  form.reset();
+  $("#cc-commission-credit-invoice").value = invoiceId;
+  $("#cc-commission-credit-title").textContent = `Nota de credito para factura ${invoice.numero}`;
+  $("#cc-commission-credit-date").value = formatDateForInput(new Date());
+  $("#cc-commission-credit-message").textContent = "";
+  form.hidden = false;
+  $("#cc-commission-credit-number").focus();
+}
+
+async function saveCommissionCreditNote(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector("button[type='submit']");
+  const message = $("#cc-commission-credit-message");
+  const invoiceId = $("#cc-commission-credit-invoice").value;
+  if (submit.disabled || !invoiceId) return;
+  submit.disabled = true;
+  try {
+    await fetchJson(`/api/comisiones/facturas/${encodeURIComponent(invoiceId)}/notas-credito`, {
+      method: "POST",
+      body: JSON.stringify({
+        numero: $("#cc-commission-credit-number").value,
+        fecha: $("#cc-commission-credit-date").value,
+        importe: parseMoneyInput($("#cc-commission-credit-amount").value)
+      })
+    });
+    form.hidden = true;
+    await reloadCurrentAccount();
+    message.textContent = "Nota de credito aplicada a la factura.";
+    message.className = "form-message ok";
+  } catch (error) {
+    message.textContent = error.message;
+    message.className = "form-message error";
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 function openCurrentAccountPanel(panelId) {
@@ -6621,8 +7451,23 @@ function selectedCompensationOrigin() {
   return found || null;
 }
 
-function selectedCompensationSignedTotal() {
-  return compensationAppliedSignedTotal(selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked"));
+function planSelectedCompensation(rows, origin) {
+  if (!String(origin?.id || "").startsWith("FONDO:") || rows.some((row) => row.signedPending < 0)) {
+    return { applications: compensationImputationRows(rows), signed: compensationAppliedSignedTotal(rows), fromFund: false };
+  }
+  const dates = new Map((state.cuenta?.movimientos || []).map((movement) => [
+    String(movement.id), parseAnyLocalDate(movement.vencimiento || movement.fecha)?.getTime() ?? Infinity
+  ]));
+  const ordered = [...rows].sort((a, b) =>
+    (dates.get(String(a.movementId)) ?? Infinity) - (dates.get(String(b.movementId)) ?? Infinity));
+  let available = Math.max(0, Math.round(Number(origin.balance || 0) * 100));
+  const applications = ordered.flatMap((row) => {
+    const cents = Math.min(available, Math.round(row.pending * 100));
+    available -= cents;
+    return cents > 0 ? [{ movementId: row.movementId, importe: cents / 100 }] : [];
+  });
+  const signed = applications.reduce((sum, row) => sum + Math.round(row.importe * 100), 0) / 100;
+  return { applications, signed, fromFund: true };
 }
 
 function renderCompensationBalancePreview() {
@@ -6641,7 +7486,9 @@ function renderCompensationBalancePreview() {
   }
   const origin = selectedCompensationOrigin();
   const before = opening ? 0 : (origin?.balance ?? compensationAvailableBalanceForClient($("#cc-payment-client").value));
-  const selected = selectedCompensationSignedTotal();
+  const rows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
+  const plan = planSelectedCompensation(rows, origin);
+  const selected = plan.signed;
   const after = before - selected;
   const selectedDisplay = opening ? after : selected;
   $("#cc-comp-balance-before").textContent = moneyValue(before);
@@ -6651,6 +7498,22 @@ function renderCompensationBalancePreview() {
   $("#cc-comp-selected").className = amountClass(selectedDisplay);
   $("#cc-comp-balance-after").textContent = moneyValue(after);
   $("#cc-comp-balance-after").className = amountClass(after);
+  const appliedById = new Map(plan.applications.map((item) => [String(item.movementId), item.importe]));
+  $all("[data-cc-impute]").forEach((checkbox) => {
+    const preview = checkbox.closest("tr")?.querySelector("[data-cc-fund-preview]");
+    if (!preview) return;
+    preview.hidden = !plan.fromFund || !checkbox.checked;
+    if (!preview.hidden) {
+      const applied = appliedById.get(checkbox.dataset.ccImpute) || 0;
+      const balance = Math.max(0, Number(checkbox.dataset.ccPending) - applied);
+      preview.textContent = `Se aplica ${moneyValue(applied)} | Queda ${moneyValue(balance)}`;
+    }
+  });
+  if (plan.fromFund) {
+    const pending = rows.reduce((sum, row) => sum + Math.round(row.pending * 100), 0) / 100 - selected;
+    if (rows.length) $("#cc-imputation-summary").textContent = `A aplicar ${moneyValue(selected)} | Queda pendiente ${moneyValue(pending)}`;
+    setMoneyInput("#cc-payment-amount", selected);
+  }
 }
 
 function fundEntryDescription(payment) {
@@ -6972,21 +7835,23 @@ function renderCurrentAccountImputations() {
       Array.from(group.comprobantes).filter(Boolean).join(" / "),
       Array.from(group.operaciones).filter(Boolean).join(" / ")
     ].filter(Boolean).join(" - ");
-    return `<tr class="cc-detail-row"><td><input type="checkbox" data-cc-impute-group="${escapeHtml(group.id)}" data-cc-group-items="${items}" data-cc-pending="${group.total}" data-cc-signed-pending="${group.total}" data-cc-concepto="${escapeHtml(`Factura comision ${group.numero}`)}" data-cc-comprobante="${escapeHtml(group.numero)}"></td><td>${escapeHtml(group.vencimiento || group.fecha || "-")}</td><td>Factura de comisiones ${escapeHtml(group.numero)}${detail ? `<br><small>${escapeHtml(detail)}</small>` : ""}</td><td>${escapeHtml(group.numero || "-")}</td><td>${moneyValue(group.total)}</td></tr>`;
+    return `<tr class="cc-detail-row"><td><input type="checkbox" data-cc-impute-group="${escapeHtml(group.id)}" data-cc-group-items="${items}" data-cc-pending="${group.total}" data-cc-signed-pending="${group.total}" data-cc-concepto="${escapeHtml(`Factura comision ${group.numero}`)}" data-cc-comprobante="${escapeHtml(group.numero)}"></td><td>${escapeHtml(group.vencimiento || group.fecha || "-")}</td><td>Factura de comisiones ${escapeHtml(group.numero)}${detail ? `<br><small>${escapeHtml(detail)}</small>` : ""}</td><td>${escapeHtml(group.numero || "-")}</td><td>${moneyValue(group.total)}</td><td><input class="money-input cc-imputation-amount" data-cc-apply-amount value="${escapeHtml(moneyValue(group.total))}" inputmode="decimal" aria-label="Importe a aplicar" disabled></td></tr>`;
   }).join("");
   const movementRows = visibleMovements.map((movement) => {
         const pending = Number(movement.importePendiente ?? Math.abs(movement.importe));
         const signedPending = Math.sign(Number(movement.importe || 0)) * pending;
-        return `<tr><td><input type="checkbox" data-cc-impute="${escapeHtml(movement.id)}" data-cc-pending="${pending}" data-cc-signed-pending="${signedPending}" data-cc-concepto="${escapeHtml(movement.concepto || "")}" data-cc-comprobante="${escapeHtml(movement.comprobante || "")}"></td><td>${escapeHtml(movement.vencimiento || "-")}</td><td>${escapeHtml(movement.concepto || "-")}</td><td>${escapeHtml(movement.comprobante || "-")}</td><td>${moneyValue(pending)}</td></tr>`;
+        return `<tr><td><input type="checkbox" data-cc-impute="${escapeHtml(movement.id)}" data-cc-pending="${pending}" data-cc-signed-pending="${signedPending}" data-cc-concepto="${escapeHtml(movement.concepto || "")}" data-cc-comprobante="${escapeHtml(movement.comprobante || "")}"></td><td>${escapeHtml(movement.vencimiento || "-")}</td><td>${escapeHtml(movement.concepto || "-")}</td><td>${escapeHtml(movement.comprobante || "-")}</td><td>${moneyValue(pending)}</td><td><input class="money-input cc-imputation-amount" data-cc-apply-amount value="${escapeHtml(moneyValue(pending))}" inputmode="decimal" aria-label="Importe a aplicar" disabled><small class="subtle" data-cc-fund-preview hidden></small></td></tr>`;
       }).join("");
   $("#cc-imputation-body").innerHTML = availableCount
     ? `${invoiceRows}${movementRows}`
-    : `<tr><td colspan="5">Sin pendientes para imputar.</td></tr>`;
+    : `<tr><td colspan="6">Sin pendientes para imputar.</td></tr>`;
 }
 
 function updateCurrentAccountImputationSummary({ selector, summarySelector, availableText, updatePaymentAmount = false }) {
   const selected = $all(selector);
-  const total = selected.reduce((sum, checkbox) => sum + Number(checkbox.dataset.ccPending || 0), 0);
+  const total = selector.includes("data-cc-impute")
+    ? selectedCurrentAccountImputationRows(selector).reduce((sum, row) => sum + Number(row.pending || 0), 0)
+    : selected.reduce((sum, checkbox) => sum + Number(checkbox.dataset.ccPending || 0), 0);
   $(summarySelector).textContent = selected.length
     ? `${selected.length} seleccionado/s - ${moneyValue(total)}`
     : availableText;
@@ -7000,9 +7865,13 @@ function refreshPrimaryImputationSummary() {
   const selected = $all("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
   const selectedRows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
   const signedTotal = selectedRows.reduce((sum, row) => sum + Number(row.signedPending || 0), 0);
-  const positiveTotal = selected
-    .filter((item) => Number(item.dataset.ccSignedPending || 0) > 0)
-    .reduce((sum, checkbox) => sum + Number(checkbox.dataset.ccPending || 0), 0);
+  $all("[data-cc-impute], [data-cc-impute-group]").forEach((checkbox) => {
+    const input = checkbox.closest("tr")?.querySelector("[data-cc-apply-amount]");
+    if (input) input.disabled = !checkbox.checked;
+  });
+  const positiveTotal = selectedRows
+    .filter((item) => Number(item.signedPending || 0) > 0)
+    .reduce((sum, row) => sum + Number(row.pending || 0), 0);
   const compensationOffset = compensationOffsetAmount(selectedRows);
   const compensationSigned = compensationAppliedSignedTotal(selectedRows);
   const discountOnly = $("#cc-discount-only")?.checked;
@@ -7163,8 +8032,7 @@ function compensationSummaryTableRow(payment, colspan) {
   return box ? `<tr class="cc-compensation-detail"><td colspan="${colspan}">${box}</td></tr>` : "";
 }
 
-function currentAccountMovementAmountForDisplay(movement, payment) {
-  const viewMode = $("#cc-view-mode")?.value || "CLIENTE";
+function currentAccountMovementAmountForDisplay(movement, payment, viewMode = $("#cc-view-mode")?.value || "CLIENTE") {
   if (viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement)) {
     const commission = Math.abs(Number(movement.importeComision || 0));
     return {
@@ -7188,6 +8056,20 @@ function currentAccountMovementAmountForDisplay(movement, payment) {
     return { value: applied, text: `${moneyValue(applied)} aplicado`, className: "amount-positive" };
   }
   return { value: signed, text: moneyValue(signed), className: amountClass(signed) };
+}
+
+function currentAccountScreenAmountForDisplay(movement, payment, viewMode) {
+  const display = currentAccountMovementAmountForDisplay(movement, payment);
+  const original = Number(movement.importe || 0);
+  const pending = Math.abs(display.value);
+  if (viewMode !== "CLIENTE" || movement.paymentId || movement.estado === "ANULADO"
+    || movement.importePendiente == null || Math.round(pending * 100) >= Math.round(Math.abs(original) * 100)) {
+    return display;
+  }
+  return {
+    className: amountClass(original),
+    text: `${moneyValue(original)}<br><small class="subtle">Pendiente: ${moneyValue(pending)}</small>`
+  };
 }
 
 function currentAccountMovementConceptForDisplay(movement, payment) {
@@ -7240,7 +8122,225 @@ async function saveExternalCurrentAccountMovement() {
   }
 }
 
-function printCurrentAccountReceipt(payment, autoPrint = false) {
+function canReplaceCurrentAccountCheque(item) {
+  return normalizeSearch(item.medio) === "e-cheq" && item.aplicacion !== "GASTO" && /^E\d+/i.test(item.referencia || "");
+}
+
+function openCurrentAccountChequeReplacement(paymentId) {
+  const payment = (state.cuenta?.pagos || []).find((row) => row.id === paymentId);
+  if (!payment || payment.anulado || payment.rectificacion) return;
+  const dialog = $("#cc-cheque-replacement");
+  const form = $("#cc-cheque-replacement-form");
+  form.reset();
+  form.dataset.paymentId = paymentId;
+  const counterpart = (state.cuenta?.pagos || []).find((row) => !row.anulado && row.id === `${paymentId}-CP`);
+  const preserve = $("#cc-cheque-preserve-counterpart");
+  preserve.hidden = !counterpart;
+  form.elements.preservarContrapartida.disabled = !counterpart;
+  form.elements.preservarContrapartida.required = Boolean(counterpart);
+  form.elements.preservarContrapartida.value = counterpart?.id || "";
+  if (counterpart) preserve.querySelector("span").textContent = `Conservar sin cambios el cobro ${counterpart.id} de ${counterpart.cliente}.`;
+  $("#cc-cheque-replacement-title").textContent = `Rectificar e-cheqs | ${paymentId} | ${payment.cliente}`;
+  $("#cc-cheque-replacement-message").textContent = "";
+  $("#cc-cheque-replacement-instruments").innerHTML = (payment.instrumentos || []).map((item, index) => canReplaceCurrentAccountCheque(item)
+    ? `<tr><td><input type="checkbox" data-cheque-index="${index}" data-importe="${Number(item.importe)}" aria-label="${escapeHtml(item.referencia)}"></td>
+      <td>${escapeHtml(item.referencia)}</td><td>${escapeHtml(item.fecha || "-")}</td><td>${moneyValue(item.importe)}</td></tr>`
+    : "").join("");
+  const movements = new Map((state.cuenta.movimientos || []).map((row) => [row.id, row]));
+  const candidates = state.cuenta.pagos.filter((row) => row.id !== paymentId && row.tipo === "PAGO" && !row.anulado
+    && !row.rectificacion && normalizeAccountName(row.cliente) === normalizeAccountName(payment.cliente))
+    .flatMap((row) => (row.imputaciones || []).filter((item) => {
+      const movement = movements.get(item.movementId);
+      return item.origen === "COMISION" && normalizeSearch(item.concepto).includes("comision sobre facturado")
+        && !movement?.facturaComisionId && movement?.estado === "IMPUTADO"
+        && Number(item.importe) === Number(item.importeOriginal);
+    }).map((item) => `<tr><td><input type="checkbox" data-commission-receipt="${escapeHtml(row.id)}"
+      data-movement-id="${escapeHtml(item.movementId)}" data-importe="${Number(item.importe)}" aria-label="${escapeHtml(item.concepto)}"></td>
+      <td>${escapeHtml(row.id)}<br><small>${escapeHtml(row.fecha || "-")}</small></td><td>${escapeHtml(item.concepto)}</td><td>${moneyValue(item.importe)}</td></tr>`));
+  $("#cc-cheque-replacement-commissions").innerHTML = candidates.join("") || '<tr><td colspan="4">Sin comisiones elegibles para rectificar.</td></tr>';
+  renderCurrentAccountChequeReplacementTotal();
+  dialog.showModal();
+}
+
+function renderCurrentAccountChequeReplacementTotal() {
+  const sum = (selector) => $all(`#cc-cheque-replacement-form ${selector}:checked`).map((row) => ({ importe: Number(row.dataset.importe) }));
+  const cheques = sum("[data-cheque-index]");
+  const commissions = sum("[data-commission-receipt]");
+  const input = $("#cc-cheque-replacement-form").elements.importe.value.trim();
+  const amounts = currentAccountChequeReplacementAmounts(cheques, commissions, parseMoneyInput(input));
+  const { chequeTotal, commissionTotal, net, refund, remaining } = amounts;
+  const parts = [`E-cheqs: ${moneyValue(chequeTotal / 100)}`, `Factura: ${moneyValue(commissionTotal / 100)}`, `Neto del reemplazo: ${moneyValue(net / 100)}`];
+  if (input && net > 0 && refund >= 0 && remaining >= 0) {
+    parts.push(`Devolucion ya entregada: ${moneyValue(refund / 100)}`, `Saldo a favor: ${moneyValue(remaining / 100)}`);
+  }
+  $("#cc-cheque-replacement-summary").textContent = parts.join(" | ");
+}
+
+function currentAccountChequeReplacementAmounts(cheques, commissions, delivered) {
+  const sumCents = (items) => items.reduce((total, row) => total + Math.round(row.importe * 100), 0);
+  const chequeTotal = sumCents(cheques);
+  const commissionTotal = sumCents(commissions);
+  const net = chequeTotal - commissionTotal;
+  const refund = Math.round(delivered * 100) - net;
+  return { chequeTotal, commissionTotal, net, refund, remaining: commissionTotal - refund };
+}
+
+async function saveCurrentAccountChequeReplacement(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const payment = (state.cuenta?.pagos || []).find((row) => row.id === form.dataset.paymentId);
+  const message = $("#cc-cheque-replacement-message");
+  if (!payment || payment.anulado || payment.rectificacion) {
+    message.textContent = "El recibo cambio. Cierre y actualice la cuenta.";
+    return;
+  }
+  const payload = Object.fromEntries(new FormData(form));
+  payload.importe = parseMoneyInput(payload.importe);
+  payload.instrumentos = [...form.querySelectorAll("[data-cheque-index]:checked")].map((row) => {
+    const index = Number(row.dataset.chequeIndex);
+    return { index, referencia: payment.instrumentos[index].referencia, importe: Number(row.dataset.importe) };
+  });
+  payload.comisiones = [...form.querySelectorAll("[data-commission-receipt]:checked")].map((row) => ({
+    pagoId: row.dataset.commissionReceipt, movementId: row.dataset.movementId, importe: Number(row.dataset.importe)
+  }));
+  if (!payload.instrumentos.length || !payload.comisiones.length) {
+    message.textContent = "Seleccione los e-cheqs y las comisiones.";
+    return;
+  }
+  const { net, refund, remaining } = currentAccountChequeReplacementAmounts(payload.instrumentos, payload.comisiones, payload.importe);
+  if (net <= 0 || refund < 0 || remaining < 0) {
+    message.textContent = "El importe entregado debe estar entre el neto del reemplazo y el total de e-cheqs devueltos.";
+    return;
+  }
+  const confirmation = [
+    "Se reemplazaran los e-cheqs elegidos y se aplicara la factura.",
+    payload.preservarContrapartida ? `El cobro ${payload.preservarContrapartida} queda sin cambios.` : "",
+    refund ? `Devolucion ya entregada: ${moneyValue(refund / 100)}.` : "",
+    `Saldo a favor del cliente: ${moneyValue(remaining / 100)}. ¿Confirmar?`
+  ].filter(Boolean).join("\n");
+  if (!window.confirm(confirmation)) return;
+  button.disabled = true;
+  try {
+    const { item } = await fetchJson(`/api/cuenta-corriente/pagos-cobros/${encodeURIComponent(payment.id)}/rectificar-echeqs`, {
+      method: "POST", body: JSON.stringify(payload)
+    });
+    $("#cc-cheque-replacement").close();
+    await reloadCurrentAccount();
+    window.alert(`Rectificacion registrada: ${item.id}. Saldo a favor: ${moneyValue(item.saldoAFavor)}.`);
+  } catch (error) {
+    if ($("#cc-cheque-replacement").open) message.textContent = error.message;
+    else window.alert(`La rectificacion se registro, pero no se pudo actualizar la vista: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function currentAccountReceiptViewButtons(payment) {
+  const id = escapeHtml(payment.id);
+  const corrected = Boolean(payment.rectificacion?.original);
+  return `<button type="button" class="small-button" data-cc-payment-receipt="${id}">${corrected ? "Ver rectificado" : "Ver comprobante"}</button>`
+    + (corrected ? ` <button type="button" class="small-button" data-cc-payment-receipt="${id}" data-cc-receipt-original>Ver original</button>` : "");
+}
+
+function originalCurrentAccountReceipt(payment, movements) {
+  const original = payment.rectificacion?.original;
+  if (!original) return null;
+  const byId = new Map(movements.map((movement) => [String(movement.id), movement]));
+  return {
+    ...payment,
+    ...original,
+    imputaciones: (original.imputaciones || []).map((item) => {
+      const movementId = item.movementId || item.rowId;
+      const movement = byId.get(String(movementId));
+      return {
+        ...item, movementId,
+        comprobante: item.comprobante ?? movement?.comprobante,
+        concepto: item.concepto ?? movement?.concepto,
+        vencimiento: item.vencimiento ?? movement?.vencimiento,
+        importeOriginal: item.importeOriginal ?? (movement ? Math.abs(movement.importe) : undefined),
+        importeOriginalFirmado: item.importeOriginalFirmado ?? movement?.importe
+      };
+    })
+  };
+}
+
+function currentAccountPaymentCorrectionHtml(payment) {
+  const correction = payment.rectificacion;
+  if (!correction) return "";
+  const links = correction.recibosOrigen?.join(", ") || correction.reciboReemplazo;
+  const returned = (correction.instrumentosDevueltos || []).map((item) => `${escapeHtml(item.referencia)}: ${moneyValue(item.importe)}`).join(" / ");
+  return `<p><strong>Rectificacion ${escapeHtml(correction.id)} | ${escapeHtml(correction.fecha)}</strong><br>
+    Factura ${escapeHtml(correction.factura)} | Recibos vinculados: ${escapeHtml(links)}
+    ${correction.contrapartidaConservada ? `<br>Cobro original del comprador sin cambios: ${escapeHtml(correction.contrapartidaConservada)}` : ""}
+    ${returned ? `<br>E-cheqs devueltos: ${returned}` : ""}
+    ${correction.importeLiberado ? `<br>Descuento devuelto al saldo del cliente: ${moneyValue(correction.importeLiberado)}` : ""}
+    ${correction.importeDevuelto ? `<br>Devolucion ya entregada: ${moneyValue(correction.importeDevuelto)}` : ""}
+    ${correction.importeDevuelto && correction.saldoDevolucion != null ? `<br>Saldo a favor al rectificar: ${moneyValue(correction.saldoDevolucion)}` : ""}
+  </p>`;
+}
+
+function currentAccountReceiptDelivery(payment, imputation) {
+  const correction = payment.rectificacion;
+  const instruments = (payment.instrumentos || []).filter((item) => item.aplicacion !== "GASTO");
+  const refundInstrument = correction?.importeDevuelto > 0
+    && Number(imputation.importeOriginalFirmado) < 0
+    && !(correction.original?.imputaciones || []).some((item) => String(item.movementId || item.rowId) === String(imputation.movementId))
+    ? instruments.find((item) => item.id === `INST-${correction.id}`)
+    : null;
+  if (refundInstrument) {
+    return { fecha: refundInstrument.fecha || correction.fecha || payment.fecha, medio: refundInstrument.medio,
+      referencia: "Devolucion de comisiones" };
+  }
+  if (payment.tipo === "PAGO" && instruments.length === 1) {
+    return { fecha: payment.fecha, medio: instruments[0].medio || payment.medio,
+      referencia: instruments[0].referencia || payment.referencia };
+  }
+  if (payment.tipo === "PAGO" && instruments.length > 1) {
+    return { fecha: payment.fecha, medio: "Varios instrumentos", referencia: payment.referencia };
+  }
+  return { fecha: payment.fecha, medio: payment.medio, referencia: payment.referencia };
+}
+
+function currentAccountReceiptInstrumentApplication(payment, item) {
+  if (item.aplicacion === "GASTO") return "Pago de gasto / tercero";
+  const reference = normalizeSearch(item.referencia || payment.referencia);
+  return payment.tipo === "PAGO" && /^(pago|entrega) por (orden|cuenta) de\b/.test(reference)
+    ? "Entrega por cuenta del cliente" : "Entrega al cliente";
+}
+
+function currentAccountRectifiedRelatedPayments(payment, imputations, payments) {
+  const correction = payment.rectificacion;
+  if (!correction || correction.reciboReemplazo !== payment.id) return "";
+  const since = parseAnyLocalDate(correction.fecha)?.getTime();
+  if (since == null) return "";
+  const linked = new Set(imputations.map((item) => String(item.movementId || "")).filter(Boolean));
+  const client = normalizeSearch(payment.cliente);
+  const seen = new Set();
+  const related = payments.filter((row) => {
+    if (!row.id || row.id === payment.id || seen.has(row.id) || row.anulado || row.tipo !== "PAGO"
+      || normalizeSearch(row.cliente) !== client || !(parseAnyLocalDate(row.fecha)?.getTime() >= since)
+      || !(row.imputaciones || []).some((item) => Number(item.importe) > 0 && linked.has(String(item.movementId)))) return false;
+    seen.add(row.id);
+    return true;
+  }).sort((a, b) => parseAnyLocalDate(a.fecha) - parseAnyLocalDate(b.fecha) || a.id.localeCompare(b.id));
+  if (!related.length) return "";
+  const rows = related.map((row) => {
+    const { medio, referencia } = currentAccountReceiptDelivery(row, {});
+    return `<tr><td>${escapeHtml(row.fecha || "-")}</td><td>${escapeHtml(row.id)}</td>
+      <td>${escapeHtml([medio, referencia].filter(Boolean).join(" - ") || "-")}</td>
+      <td class="amount">${moneyValue(row.importe)}</td></tr>`;
+  }).join("");
+  return `<h2>Pagos vinculados desde la rectificacion</h2><p>Son comprobantes separados y no forman parte del total de este recibo.</p>
+    <table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Total del otro recibo</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = false) {
+  if (showOriginal) {
+    payment = originalCurrentAccountReceipt(payment, state.cuenta?.movimientos || []);
+    if (!payment) return;
+  }
   const popup = window.open("", "_blank", "width=900,height=800");
   if (!popup) return;
   const isCompensation = payment.tipo === "COMPENSACION";
@@ -7251,31 +8351,8 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
       ? []
       : [{ medio: payment.medio, fecha: payment.fecha, referencia: payment.referencia, importe: payment.importe }];
   const imputations = payment.imputaciones || [];
-  const isDiscountImputation = (item) => {
-    const text = normalizeSearch(`${item.concepto || ""} ${item.comprobante || ""} ${item.movementId || ""}`);
-    const movementId = normalizeSearch(item.movementId || "");
-    if (payment.tipo === "COMPENSACION") {
-      const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
-      return originalSigned > 0;
-    }
-    if (payment.tipo === "PAGO" && (movementId.includes("vendedor-fact") || movementId.includes("vendedor-efec") || movementId.includes("fp-vendedor"))) return false;
-    if (payment.tipo === "COBRO" && (movementId.includes("comprador-fact") || movementId.includes("comprador-efec") || movementId.includes("fp-comprador"))) return false;
-    const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
-    if (originalSigned) return payment.tipo === "PAGO" ? originalSigned > 0 : originalSigned < 0;
-    if (text.includes("comisionista")) return false;
-    return text.includes("comision") ||
-      text.includes("descuento") ||
-      text.includes("retencion") ||
-      text.includes("gasto") ||
-      text.includes("guia") ||
-      text.includes("dte") ||
-      text.includes("flete") ||
-      text.includes("pesada") ||
-      text.includes("vacunacion") ||
-      text.includes("veterinario");
-  };
-  const paidImputations = imputations.filter((item) => !isDiscountImputation(item));
-  const discountImputations = imputations.filter(isDiscountImputation);
+  const paidImputations = imputations.filter((item) => !currentAccountIsDiscountImputation(payment, item));
+  const discountImputations = imputations.filter((item) => currentAccountIsDiscountImputation(payment, item));
   const paidTotal = paidImputations.reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const discountTotal = discountImputations.reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const instrumentTotal = instruments.reduce((sum, item) => sum + Number(item.importe || 0), 0);
@@ -7284,10 +8361,15 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
     .reduce((sum, item) => sum + Number(item.importe || 0), 0);
   const instrumentClientTotal = instrumentTotal - instrumentExpenseTotal;
   const controlNet = paidTotal - discountTotal;
+  const pendingByMovement = new Map(paidImputations.map((item, i) => [item.movementId || i, Number(item.saldoPendiente || 0)]));
+  const pendingOnReceipt = [...pendingByMovement.values()].reduce((sum, amount) => sum + amount, 0);
+  const receiptReference = payment.referencia || (instruments.length === 1 ? instruments[0].referencia : "") || "-";
   const balanceCredit = Math.abs(Number(payment.saldoFavor || 0));
   const compensation = compensationSummary(payment);
   const receiptKind = isFund ? "Fondos disponibles" : payment.tipo === "COMPENSACION" ? "Compensacion" : payment.tipo === "PAGO" ? "Pago" : "Cobro";
-  const receiptTitle = safePdfTitle(payment.id, receiptKind, payment.cliente, payment.fecha);
+  const receiptVersion = showOriginal ? "Original" : payment.rectificacion ? "Rectificado" : "";
+  const rectified = receiptVersion === "Rectificado";
+  const receiptTitle = safePdfTitle(payment.id, [receiptKind, receiptVersion].filter(Boolean).join(" "), payment.cliente, payment.fecha);
   const imputationOriginalAmount = (item) => {
     const original = Number(item.importeOriginal ?? 0);
     if (original) return Math.abs(original);
@@ -7307,15 +8389,14 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
       .flatMap((row) => (row.imputaciones || [])
         .filter((imputation) => String(imputation.movementId || "") === movementId)
         .map((imputation) => ({
-          fecha: row.fecha || "",
+          ...currentAccountReceiptDelivery(row, imputation),
           recibo: row.id || "-",
-          medio: row.medio || "",
-          referencia: row.referencia || "",
           importe: Number(imputation.importe || 0),
           actual: String(row.id || "") === String(payment.id || "")
         })))
       .filter((row) => row.importe)
-      .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || String(a.recibo).localeCompare(String(b.recibo)));
+      .sort((a, b) => (parseAnyLocalDate(a.fecha)?.getTime() || 0) - (parseAnyLocalDate(b.fecha)?.getTime() || 0)
+        || a.recibo.localeCompare(b.recibo));
   };
   const deliveryHistoryRows = (rows) => rows
     .map((item) => {
@@ -7331,42 +8412,49 @@ function printCurrentAccountReceipt(payment, autoPrint = false) {
           <td class="amount">${moneyValue(row.importe)}</td>
           <td>${row.actual ? "Este recibo" : "Anterior"}</td>
         </tr>`).join("")}
-        <tr class="history-total"><td colspan="3">Total entregado a cuenta</td><td class="amount">${moneyValue(totalDelivered)}</td><td>Saldo: ${moneyValue(item.saldoPendiente || 0)}</td></tr>`;
+        <tr class="history-total"><td colspan="3">Total aplicado a este vencimiento</td><td class="amount">${moneyValue(totalDelivered)}</td><td>Saldo: ${moneyValue(item.saldoPendiente || 0)}</td></tr>`;
     })
     .filter(Boolean)
     .join("");
   const imputationRows = (rows, emptyText) => rows.length
-    ? rows.map((item) => `<tr><td>${escapeHtml(item.vencimiento || "-")}</td><td>${escapeHtml(item.comprobante || "-")}</td><td>${escapeHtml(item.concepto || item.movementId)}</td><td class="amount">${moneyValue(imputationOriginalAmount(item))}</td><td class="amount">${moneyValue(item.importe)}</td><td class="amount">${moneyValue(item.saldoPendiente)}</td></tr>`).join("")
+    ? rows.map((item) => `<tr><td>${escapeHtml(item.vencimiento || "-")}</td><td>${escapeHtml(item.comprobante || "-")}</td><td>${escapeHtml(item.concepto || item.movementId)}</td><td class="amount">${moneyValue(imputationOriginalAmount(item))}</td><td class="amount">${moneyValue(item.importe)}</td><td class="amount">${showOriginal && item.saldoPendiente == null ? "-" : moneyValue(item.saldoPendiente)}</td></tr>`).join("")
     : `<tr><td colspan="6">${emptyText}</td></tr>`;
-  const paidDeliveryHistory = deliveryHistoryRows(paidImputations);
+  const paidDeliveryHistory = showOriginal || rectified ? "" : deliveryHistoryRows(paidImputations);
+  const relatedPayments = rectified ? currentAccountRectifiedRelatedPayments(payment, paidImputations, paymentsForDeliveryHistory) : "";
   const hasDollarInstrument = instruments.some((item) => Number(item.dolarCantidad || 0) || Number(item.dolarCotizacion || 0) || isDollarInstrumentMethod(item.medio));
   const instrumentHeader = hasDollarInstrument
     ? `<tr><th>Medio</th><th>Aplicacion</th><th>Fecha</th><th>Referencia</th><th>Dolares</th><th>Cotizacion</th><th>Importe</th></tr>`
     : `<tr><th>Medio</th><th>Aplicacion</th><th>Fecha</th><th>Referencia</th><th>Importe</th></tr>`;
   const instrumentRows = instruments.map((item) => hasDollarInstrument
-    ? `<tr><td>${escapeHtml(item.medio)}</td><td>${item.aplicacion === "GASTO" ? "Pago de gasto / tercero" : "Entrega al cliente"}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td>${item.dolarCantidad ? `USD ${plainNumberValue(item.dolarCantidad)}` : "-"}</td><td>${item.dolarCotizacion ? moneyValue(item.dolarCotizacion) : "-"}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`
-    : `<tr><td>${escapeHtml(item.medio)}</td><td>${item.aplicacion === "GASTO" ? "Pago de gasto / tercero" : "Entrega al cliente"}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("");
+    ? `<tr><td>${escapeHtml(item.medio)}</td><td>${currentAccountReceiptInstrumentApplication(payment, item)}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td>${item.dolarCantidad ? `USD ${plainNumberValue(item.dolarCantidad)}` : "-"}</td><td>${item.dolarCotizacion ? moneyValue(item.dolarCotizacion) : "-"}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`
+    : `<tr><td>${escapeHtml(item.medio)}</td><td>${currentAccountReceiptInstrumentApplication(payment, item)}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("");
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(receiptTitle)}</title><style>
     body{font-family:Arial,sans-serif;margin:10mm;color:#173632} header{display:flex;align-items:center;gap:14px;border-bottom:2px solid #173632;padding-bottom:8px} img{width:76px;height:76px;object-fit:contain;background:#173632;padding:6px} h1{font-size:18px;margin:0} h2{font-size:13px;margin-top:14px} p{margin:3px 0;font-size:11px} table{width:100%;border-collapse:collapse;font-size:10px} th,td{border:1px solid #cbd7d4;padding:5px;text-align:left;vertical-align:top} th{background:#edf3f1} .amount{text-align:right;font-weight:700;white-space:nowrap}.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0}.summary div{border:1px solid #cbd7d4;background:#f8fbfa;padding:6px}.summary span{display:block;color:#52706b;font-size:9px}.summary strong{font-size:12px}.discount th{background:#f8ebe5}.discount-total{background:#fff3e8;font-weight:700}.net-total{background:#eaf2ff;font-weight:700}.history-title td{background:#edf3f1;font-weight:700}.history-total{background:#f8fbfa;font-weight:700}.current-delivery{background:#fff8ed} button{margin-top:14px;padding:8px 12px}@media print{@page{size:A4 portrait;margin:9mm}button{display:none}body{margin:0}}
   </style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${isFund ? "Comprobante de fondos disponibles del cliente" : payment.tipo === "COMPENSACION" ? "Comprobante de aplicacion de saldo disponible" : payment.tipo === "PAGO" ? "Comprobante de pago" : "Comprobante de cobro"}</h1><p><strong>${escapeHtml(payment.id)}</strong></p><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p></div></header>
   ${payment.anulado ? `<p><strong>COMPROBANTE ANULADO</strong></p>` : ""}
-  <p><strong>Cliente:</strong> ${escapeHtml(payment.cliente)}</p><p><strong>Fecha:</strong> ${escapeHtml(payment.fecha)}</p><p><strong>Importe:</strong> ${moneyValue(payment.importe)}</p><p><strong>${payment.tipo === "COMPENSACION" ? "Medio utilizado" : isFund ? "Origen / referencia" : "Referencia"}:</strong> ${escapeHtml(payment.tipo === "COMPENSACION" ? `${payment.medio || "-"}${payment.referencia ? ` - ${payment.referencia}` : ""}` : payment.referencia || "-")}</p>
+  ${showOriginal ? `<p><strong>VERSION ORIGINAL, ANTERIOR A LA RECTIFICACION</strong> | ${escapeHtml(payment.rectificacion.id)}</p>` : receiptVersion ? '<p><strong>VERSION RECTIFICADA</strong></p>' : ""}
+  <p><strong>Cliente:</strong> ${escapeHtml(payment.cliente)}</p><p><strong>${rectified ? "Fecha del recibo original" : "Fecha"}:</strong> ${escapeHtml(payment.fecha)}</p>
+  ${rectified ? "" : `<p><strong>Importe:</strong> ${moneyValue(payment.importe)}</p>`}
+  ${rectified && receiptReference === "-" ? "" : `<p><strong>${payment.tipo === "COMPENSACION" ? "Medio utilizado" : isFund ? "Origen / referencia" : "Referencia"}:</strong> ${escapeHtml(payment.tipo === "COMPENSACION" ? `${payment.medio || "-"}${payment.referencia ? ` - ${payment.referencia}` : ""}` : receiptReference)}</p>`}
+  ${showOriginal ? "" : currentAccountPaymentCorrectionHtml(payment)}
   ${payment.cuentaAsociada || payment.tipoOrigen ? `<p><strong>Cuenta asociada:</strong> ${escapeHtml(payment.cuentaAsociada || "-")} &nbsp; <strong>Tipo de origen:</strong> ${escapeHtml(payment.tipoOrigen || "-")}</p>` : ""}
   <div class="summary">
-    <div><span>${isFund ? "Fondos recibidos directamente" : payment.tipo === "COMPENSACION" ? "Saldo disponible aplicado" : payment.tipo === "PAGO" && instrumentExpenseTotal ? "Total instrumentos emitidos" : payment.tipo === "PAGO" ? "Importe pagado" : "Importe cobrado"}</span><strong>${moneyValue(instrumentTotal || payment.importe)}</strong></div>
+    <div><span>${rectified ? "Total de este recibo rectificado" : isFund ? "Fondos recibidos directamente" : payment.tipo === "COMPENSACION" ? "Saldo disponible aplicado" : payment.tipo === "PAGO" && instrumentExpenseTotal ? "Total instrumentos emitidos" : payment.tipo === "PAGO" ? "Importe pagado" : "Importe cobrado"}</span><strong>${moneyValue(instrumentTotal || payment.importe)}</strong></div>
     ${payment.tipo === "PAGO" && instrumentExpenseTotal ? `<div><span>Entrega al cliente</span><strong>${moneyValue(instrumentClientTotal)}</strong></div>` : ""}
     <div><span>${isFund ? "Aplicado en este comprobante" : payment.tipo === "COMPENSACION" ? "Liquidacion aplicada" : "Vencimientos aplicados"}</span><strong>${moneyValue(paidTotal)}</strong></div>
     <div><span>Descuentos / gastos / comisiones</span><strong>${moneyValue(discountTotal)}</strong></div>
     ${balanceCredit ? `<div><span>${payment.tipo === "PAGO" ? "Adelanto a recuperar" : "Saldo a favor / anticipo"}</span><strong>${moneyValue(balanceCredit)}</strong></div>` : ""}
-    <div><span>${isFund ? "Saldo disponible de este origen" : payment.tipo === "COMPENSACION" ? compensation?.label || "Saldo resultante informado" : "Control neto"}</span><strong>${moneyValue(isFund ? compensationRunningBalance(payment) : payment.tipo === "COMPENSACION" ? Math.abs(compensation?.runningBalance ?? compensation?.saldo ?? controlNet) : controlNet)}</strong></div>
+    ${rectified ? "" : `<div><span>${isFund ? "Saldo disponible de este origen" : payment.tipo === "COMPENSACION" ? compensation?.label || "Saldo resultante informado" : "Control neto"}</span><strong>${moneyValue(isFund ? compensationRunningBalance(payment) : payment.tipo === "COMPENSACION" ? Math.abs(compensation?.runningBalance ?? compensation?.saldo ?? controlNet) : controlNet)}</strong></div>`}
   </div>
+  ${!showOriginal && payment.tipo === "PAGO" && pendingOnReceipt > 0.01 ? `<p><strong>Saldo pendiente de los vencimientos de este recibo: ${moneyValue(pendingOnReceipt)}</strong></p>` : ""}
   ${payment.tipo === "COMPENSACION" ? `<p><strong>Nota:</strong> Este comprobante deja constancia de que los gastos se pagan con fondos disponibles del cliente; no representa un pago realizado por Gonzalo Espinosa ni plata personal adicional del cliente.</p>` : isFund ? `<p><strong>Nota:</strong> Este importe ya formaba parte del pago ${escapeHtml(payment.sourcePaymentId || "registrado")}. Se controla como dinero depositado directamente al cliente y no duplica el cobro ni modifica nuevamente su cuenta corriente.</p><h2>Instrumento recibido por el cliente</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>` : `<h2>Detalle de instrumentos</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>`}
-  <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes pagados / vencimientos cancelados" : "Importes cobrados / vencimientos cancelados"}</h2>
+  <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes aplicados a cada vencimiento" : "Importes cobrados / vencimientos cancelados"}</h2>
   <table><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe aplicado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(paidImputations, "Sin vencimientos liquidados en este comprobante.")}</tbody></table>
-  ${paidDeliveryHistory ? `<h2>Entregas realizadas a cuenta</h2><table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Importe</th><th>Estado</th></tr></thead><tbody>${paidDeliveryHistory}</tbody></table>` : ""}
+  ${paidDeliveryHistory ? `<h2>Historial de imputaciones</h2><table><thead><tr><th>Fecha</th><th>Recibo</th><th>Medio / referencia</th><th>Aplicado al vencimiento</th><th>Estado</th></tr></thead><tbody>${paidDeliveryHistory}</tbody></table>` : ""}
   <h2>Descuentos aplicados</h2>
   <table class="discount"><thead><tr><th>Vencimiento</th><th>Comprobante</th><th>Concepto</th><th>Importe original</th><th>Importe descontado</th><th>Saldo pendiente</th></tr></thead><tbody>${imputationRows(discountImputations, "Sin descuentos aplicados.")}<tr class="discount-total"><td colspan="4">Total descuentos / comisiones</td><td class="amount">${moneyValue(discountTotal)}</td><td></td></tr><tr class="net-total"><td colspan="4">${instrumentExpenseTotal ? "Total instrumentos emitidos" : "Neto del comprobante"}</td><td class="amount">${moneyValue(instrumentTotal || payment.importe)}</td><td></td></tr></tbody></table>
+  ${relatedPayments}
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
   finishPrintPopup(popup, autoPrint);
 }
@@ -7407,11 +8495,13 @@ function matchesCurrentAccountReportFilters(movement, filters, includeDueFilter 
       : matchesCurrentAccountClientSearch(movement, filters.words, filters.exactClient);
   return matchesEntity
     && (filters.conceptFilter !== "COMISION" || isCommissionPendingMovement(movement, filters.viewMode))
+    && (filters.conceptFilter !== "COBRO_CONSIGNATARIA" || (filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)))
+    && (filters.conceptFilter !== "EFECTIVO" || isCurrentAccountCashBalance(movement))
     && matchesCurrentAccountOperationType(movement, filters.operationTypeFilter)
     && matchesCurrentAccountKeyword(movement, filters.keywordWords || [])
     && (!filters.associatedAccount || normalizeSearch(movement.cuentaAsociada || "").includes(filters.associatedAccount))
     && (!filters.originType || normalizeSearch(movement.tipoOrigen || "").includes(filters.originType))
-    && (!includeStatusFilter || filters.statusFilter === "TODOS" || currentAccountMovementStatusFilterValue(movement, filters.viewMode) === filters.statusFilter)
+    && (!includeStatusFilter || matchesCurrentAccountMovementStatus(movement, filters.viewMode, filters.statusFilter))
     && matchesCurrentAccountDateRange(movement, filters.dateFrom, filters.dateTo)
     && (!includeDueFilter || matchesCurrentAccountDueFilter(movement, filters.dueFilter));
 }
@@ -7438,6 +8528,306 @@ function currentAccountImputationsByMovement() {
     });
   });
   return result;
+}
+
+function currentAccountIsDiscountImputation(payment, item) {
+  const text = normalizeSearch(`${item.concepto || ""} ${item.comprobante || ""} ${item.movementId || ""}`);
+  const movementId = normalizeSearch(item.movementId || "");
+  if (payment.tipo === "COMPENSACION") {
+    const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
+    return originalSigned > 0;
+  }
+  if (payment.tipo === "PAGO" && (movementId.includes("vendedor-fact") || movementId.includes("vendedor-efec") || movementId.includes("fp-vendedor"))) return false;
+  if (payment.tipo === "COBRO" && (movementId.includes("comprador-fact") || movementId.includes("comprador-efec") || movementId.includes("fp-comprador"))) return false;
+  const originalSigned = Number(item.importeOriginalFirmado ?? item.importeFirmadoOriginal ?? 0);
+  if (originalSigned) return payment.tipo === "PAGO" ? originalSigned > 0 : originalSigned < 0;
+  if (text.includes("comisionista")) return false;
+  return text.includes("comision") ||
+    text.includes("descuento") ||
+    text.includes("retencion") ||
+    text.includes("gasto") ||
+    text.includes("guia") ||
+    text.includes("dte") ||
+    text.includes("flete") ||
+    text.includes("pesada") ||
+    text.includes("vacunacion") ||
+    text.includes("veterinario");
+}
+
+function currentAccountBusinessKey(movement) {
+  if (movement.paymentId || movement.estado === "ANULADO" || movement.tipoAjuste || !Number(movement.importe)) return "";
+  const origin = movement.origen;
+  const externalSale = origin === "EXTERNO" && /^venta\b/.test(normalizeSearch(movement.concepto));
+  const id = (origin === "OPERACION" || origin === "FACTURACION_PARCIAL")
+    ? movement.operacion
+    : externalSale ? String(movement.id || "").replace(/-(NETO(?:-\d+)?|IVA|VTO-\d+)$/i, "") : "";
+  return id ? JSON.stringify([normalizeAccountName(movement.cliente), id, Math.sign(Number(movement.importe))]) : "";
+}
+
+function currentAccountBusinessGroups(selected, all, payments, clientWords = []) {
+  const selectedKeys = new Set(selected
+    .filter((movement) => clientWords.every((word) => normalizeSearch(movement.cliente).includes(word)))
+    .map(currentAccountBusinessKey).filter(Boolean));
+  const groups = new Map();
+  for (const movement of all) {
+    const key = currentAccountBusinessKey(movement);
+    if (!key || !selectedKeys.has(key)) continue;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key, id: movement.operacion || movement.comprobante || JSON.parse(key)[1], cliente: movement.cliente,
+        fecha: movement.fecha, heads: 0, original: 0, applied: 0, pending: 0,
+        type: movement.origen === "EXTERNO" || Number(movement.importe) < 0 ? "Venta" : "Compra",
+        counterpart: movement.contraparte || (Number(movement.importe) < 0 ? movement.comprador : movement.vendedor),
+        installments: [], receipts: new Map()
+      });
+    }
+    const group = groups.get(key);
+    group.heads = Math.max(group.heads, Number(movement.cabezasOperacion || 0));
+    group.original += Math.round(Math.abs(Number(movement.importe)) * 100);
+    group.applied += Math.round(Math.abs(Number(movement.importeImputado || 0)) * 100);
+    group.pending += Math.round(Math.abs(Number(movement.importePendiente ?? movement.importe)) * 100);
+    group.installments.push(movement);
+  }
+  const byMovement = new Map();
+  const accountMovements = new Map(all.map((movement) => [String(movement.id), movement]));
+  for (const group of groups.values()) {
+    for (const movement of group.installments) byMovement.set(String(movement.id), { group, movement });
+  }
+  for (const payment of payments) {
+    if (payment.anulado || !payment.id) continue;
+    const allApplications = payment.imputaciones || [];
+    const discounts = ["PAGO", "COBRO"].includes(payment.tipo)
+      ? allApplications.filter((item) => currentAccountIsDiscountImputation(payment, item)).map((item) => {
+          const movement = accountMovements.get(String(item.movementId));
+          return {
+            description: item.concepto || movement?.concepto || item.comprobante || "Descuento",
+            operation: movement?.operacion || "",
+            amount: Math.abs(Number(item.importe || 0))
+          };
+        }).filter((item) => item.amount > 0)
+      : [];
+    for (const item of allApplications) {
+      const match = byMovement.get(String(item.movementId));
+      if (!match || !Number(item.importe)) continue;
+      const { group, movement } = match;
+      if (!group.receipts.has(payment.id)) group.receipts.set(payment.id, {
+        payment, amount: 0, allocations: [], discounts,
+        nonDiscountCount: allApplications.length - discounts.length, operation: movement.operacion || ""
+      });
+      const receipt = group.receipts.get(payment.id);
+      receipt.amount += Math.round(Math.abs(Number(item.importe)) * 100);
+      receipt.allocations.push({ date: movement.vencimiento || movement.fecha, amount: Math.abs(Number(item.importe)) });
+    }
+  }
+  const dateValue = (value) => parseAnyLocalDate(value)?.getTime() || 0;
+  return [...groups.values()].map((group) => ({
+    ...group,
+    installments: group.installments.sort((a, b) => dateValue(a.vencimiento) - dateValue(b.vencimiento)),
+    receipts: [...group.receipts.values()].sort((a, b) => dateValue(a.payment.fecha) - dateValue(b.payment.fecha))
+  })).sort((a, b) => dateValue(b.fecha) - dateValue(a.fecha) || a.id.localeCompare(b.id, "es"));
+}
+
+function currentAccountBusinessDiscountTotal(receipt) {
+  return (receipt.discounts || []).reduce((sum, item) => sum + Math.round(item.amount * 100), 0);
+}
+
+function currentAccountBusinessReceiptIsShared(receipt, instrumentTotal) {
+  const { payment } = receipt;
+  const net = Math.round(Math.abs(Number(payment.importe || 0)) * 100);
+  const discounts = currentAccountBusinessDiscountTotal(receipt);
+  const differentAmount = (amount) => amount && amount !== receipt.amount && amount + discounts !== receipt.amount;
+  return (receipt.nonDiscountCount ?? (payment.imputaciones || []).length) > receipt.allocations.length
+    || differentAmount(net) || differentAmount(instrumentTotal);
+}
+
+function currentAccountBusinessDiscountHtml(receipt) {
+  if (!receipt.discounts?.length) return "";
+  const discounts = receipt.discounts.map((item) => {
+    const operation = item.operation && item.operation !== receipt.operation
+      ? ` | Otra operacion: ${item.operation}` : "";
+    return `<li>${escapeHtml(item.description + operation)}: <strong>${moneyValue(item.amount)}</strong></li>`;
+  }).join("");
+  return `<div><strong>Descuentos del recibo: ${moneyValue(currentAccountBusinessDiscountTotal(receipt) / 100)}</strong>
+    <ul class="instrument-list">${discounts}</ul></div>`;
+}
+
+function currentAccountBusinessNetLabel(payment) {
+  if (payment.tipo === "COMPENSACION") return "Aplicacion de saldo";
+  const medium = payment.medio || "Sin medio informado";
+  return normalizeSearch(medium) === "efectivo" && payment.tipo === "PAGO" ? "Efectivo entregado" : medium;
+}
+
+function currentAccountBusinessReceiptHtml(receipt, printable) {
+  const { payment } = receipt;
+  const instruments = payment.instrumentos || [];
+  const title = payment.tipo === "COMPENSACION" ? "Aplicacion de saldo" : "Recibo";
+  const reference = [payment.medio, payment.referencia || payment.compensationOriginLabel].filter(Boolean).join(" | ");
+  const allocations = receipt.allocations.map((item) => `${escapeHtml(item.date || "-")} (${moneyValue(item.amount)})`).join(", ");
+  const instrumentTotal = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
+  const shared = currentAccountBusinessReceiptIsShared(receipt, instrumentTotal);
+  return `<div class="cc-business-receipt">
+    <div class="panel-head"><div><strong>${title} ${escapeHtml(payment.id)} | ${escapeHtml(payment.fecha || "-")}</strong>
+      <div class="subtle">${escapeHtml(reference)}</div></div>
+      <strong>Aplicado a esta operacion: ${moneyValue(receipt.amount / 100)}</strong>
+      ${printable ? "" : `<div>${currentAccountReceiptViewButtons(payment)}</div>`}
+    </div>
+    <p class="subtle">Vencimientos: ${allocations}</p>
+    ${instruments.length ? `<div class="table-wrap compact-table"><table>
+      <thead><tr><th>Instrumento del recibo</th><th>Fecha / vto.</th><th>Referencia</th><th>Importe del instrumento</th></tr></thead>
+      <tbody>${instruments.map((item) => `<tr><td>${escapeHtml(item.medio || "-")}</td><td>${escapeHtml(item.fecha || "-")}</td><td>${escapeHtml(item.referencia || "-")}</td><td class="amount">${moneyValue(item.importe)}</td></tr>`).join("")}</tbody>
+    </table></div>${shared ? '<p class="subtle">El detalle de instrumentos corresponde al recibo completo; no esta discriminado por operacion.</p>' : ""}`
+      : receipt.discounts?.length && payment.importe ? `<p>${escapeHtml(currentAccountBusinessNetLabel(payment))}: <strong>${moneyValue(payment.importe)}</strong></p>` : ""}
+    ${currentAccountBusinessDiscountHtml(receipt)}
+  </div>`;
+}
+
+function currentAccountBusinessGroupsHtml(groups, { printable = false, opened = new Set() } = {}) {
+  if (!groups.length) return '<p class="subtle">Sin ventas o compras para los filtros aplicados.</p>';
+  return groups.map((group) => {
+    const key = encodeURIComponent(group.key);
+    const heading = `${group.type} | ${group.id}`;
+    const parts = [group.cliente, group.counterpart, group.fecha, group.heads ? `${plainNumberValue(group.heads)} cab.` : ""].filter(Boolean).join(" | ");
+    const otherApplied = Math.max(0, group.applied - group.receipts.reduce((sum, receipt) => sum + receipt.amount, 0));
+    return `<details class="cc-business-operation" data-cc-business-key="${key}"${printable || opened.has(key) ? " open" : ""}>
+      <summary><span><strong>${escapeHtml(heading)}</strong><small>${escapeHtml(parts)}</small></span>
+        <span class="cc-business-amounts"><span>Original <strong>${moneyValue(group.original / 100)}</strong></span>
+          <span>Imputado <strong>${moneyValue(group.applied / 100)}</strong></span>
+          <span>Pendiente <strong>${moneyValue(group.pending / 100)}</strong></span></span>
+      </summary>
+      <div class="cc-business-detail">
+        <h4>Vencimientos</h4>
+        <div class="table-wrap compact-table"><table>
+          <thead><tr><th>Fecha</th><th>Detalle</th><th>Importe original</th><th>Imputado</th><th>Pendiente</th></tr></thead>
+          <tbody>${group.installments.map((item) => `<tr><td>${escapeHtml(item.vencimiento || item.fecha || "-")}</td>
+            <td>${escapeHtml(item.comprobante || "-")}<br><small>${escapeHtml(currentAccountConceptText(item, "CLIENTE"))}</small></td>
+            <td class="amount">${moneyValue(Math.abs(item.importe))}</td><td class="amount">${moneyValue(Math.abs(item.importeImputado || 0))}</td>
+            <td class="amount">${moneyValue(Math.abs(item.importePendiente ?? item.importe))}</td></tr>`).join("")}</tbody>
+        </table></div>
+        <h4>Recibos e imputaciones</h4>
+        ${group.receipts.map((receipt) => currentAccountBusinessReceiptHtml(receipt, printable)).join("")
+          || '<p class="subtle">Sin recibos imputados a esta operacion.</p>'}
+        ${otherApplied ? `<p class="subtle">Otras imputaciones sin recibo en este detalle: ${moneyValue(otherApplied / 100)}</p>` : ""}
+      </div>
+    </details>`;
+  }).join("");
+}
+
+function renderCurrentAccountOperationList(selected, all, clientWords) {
+  const body = $("#cc-operation-list");
+  if (!clientWords.length) {
+    body.innerHTML = '<p class="subtle">Busque un cliente para ver sus operaciones.</p>';
+    return;
+  }
+  const opened = new Set([...body.querySelectorAll("details[open]")].map((item) => item.dataset.ccBusinessKey));
+  const groups = currentAccountBusinessGroups(selected, all, state.cuenta.pagos || [], clientWords);
+  body.innerHTML = currentAccountBusinessGroupsHtml(groups, { opened });
+}
+
+function currentAccountBusinessPendingDetail(item) {
+  if (item.origen === "FACTURACION_PARCIAL") return "Facturacion parcial";
+  if (item.tipoDesglose === "IVA_FISCAL") return "IVA fiscal";
+  return /\befectivo\b/.test(normalizeSearch(item.concepto)) ? "Efectivo" : "Facturado / liquidacion";
+}
+
+function currentAccountBusinessInstrumentLabel(item) {
+  const reference = String(item.referencia || "").trim();
+  if (/^retencion\b/.test(normalizeSearch(reference))) return reference;
+  const medium = String(item.medio || "Instrumento").trim();
+  return reference && normalizeSearch(reference) !== normalizeSearch(medium) ? `${medium} | ${reference}` : medium;
+}
+
+function currentAccountBusinessPrintHtml(groups) {
+  if (!groups.length) return '<p>Sin ventas o compras para los filtros aplicados.</p>';
+  const summaries = groups.map((group) => {
+    const pending = new Map();
+    for (const item of group.installments) {
+      const amount = Math.round(Math.abs(Number(item.importePendiente ?? item.importe)) * 100);
+      if (!amount) continue;
+      const date = item.vencimiento || item.fecha || "-";
+      const concept = currentAccountBusinessPendingDetail(item);
+      const key = JSON.stringify([date, concept]);
+      const entry = pending.get(key) || { date, concept, amount: 0 };
+      entry.amount += amount;
+      pending.set(key, entry);
+    }
+    const pendingItems = [...pending.values()];
+    const pendingCash = pendingItems.reduce((sum, item) => sum + (item.concept === "Efectivo" ? item.amount : 0), 0);
+    return { group, pendingItems, pendingCash };
+  });
+  const summaryRows = summaries.map(({ group, pendingCash }) => `<tr><td>${escapeHtml(group.fecha || "-")}</td>
+    <td><strong>${escapeHtml(group.id)}</strong> <small>${escapeHtml(group.type)}</small></td>
+    <td>${escapeHtml(group.counterpart || "-")}</td><td class="amount">${group.heads ? plainNumberValue(group.heads) : "-"}</td>
+    <td class="amount">${moneyValue(group.original / 100)}</td><td class="amount">${moneyValue(group.applied / 100)}</td>
+    <td class="amount">${moneyValue((group.pending - pendingCash) / 100)}</td>
+    <td class="amount">${moneyValue(pendingCash / 100)}</td>
+    <td class="amount balance">${moneyValue(group.pending / 100)}</td></tr>`).join("");
+  const totals = summaries.reduce((sum, { group, pendingCash }) => ({
+    pending: sum.pending + group.pending,
+    cash: sum.cash + pendingCash
+  }), { pending: 0, cash: 0 });
+  const sections = summaries.map(({ group, pendingItems }) => {
+    const pendingLines = pendingItems.map((item) =>
+      `<li>${escapeHtml(item.date)} | ${item.concept}: <strong>${moneyValue(item.amount / 100)}</strong></li>`).join("");
+    const receipts = group.receipts.map((receipt) => {
+      const { payment, amount, allocations } = receipt;
+      const instruments = payment.instrumentos || [];
+      const totalInstruments = instruments.reduce((sum, item) => sum + Math.round(Math.abs(Number(item.importe || 0)) * 100), 0);
+      const shared = currentAccountBusinessReceiptIsShared(receipt, totalInstruments);
+      const label = currentAccountBusinessNetLabel(payment);
+      const method = instruments.length
+        ? `<ul class="instrument-list">${instruments.map((item) =>
+          `<li>${escapeHtml(currentAccountBusinessInstrumentLabel(item))}${item.fecha ? ` | ${escapeHtml(item.fecha)}` : ""}: <strong>${moneyValue(item.importe)}</strong></li>`).join("")}</ul>`
+        : payment.tipo !== "COMPENSACION" && payment.importe
+          ? `${escapeHtml(label)}: <strong>${moneyValue(payment.importe)}</strong>${shared ? '<small>Importe neto del recibo completo.</small>' : ""}`
+          : escapeHtml([label, payment.referencia || payment.compensationOriginLabel].filter(Boolean).join(" | "));
+      const dueDates = [...new Set(allocations.map((item) => item.date).filter(Boolean))].join(", ");
+      return `<tr><td>${escapeHtml(payment.fecha || "-")}</td>
+        <td><strong>${escapeHtml(payment.id)}</strong>${dueDates ? `<small>Vto. ${escapeHtml(dueDates)}</small>` : ""}</td>
+        <td>${method}${shared && instruments.length ? '<small>Instrumentos del recibo completo, no asignados por operacion.</small>' : ""}${currentAccountBusinessDiscountHtml(receipt)}</td>
+        <td class="amount">${moneyValue(amount / 100)}</td></tr>`;
+    }).join("");
+    const otherApplied = Math.max(0, group.applied - group.receipts.reduce((sum, receipt) => sum + receipt.amount, 0));
+    return `<section class="business-print-operation">
+      <h2>${escapeHtml(group.type)} ${escapeHtml(group.id)}${group.counterpart ? ` | ${escapeHtml(group.counterpart)}` : ""}</h2>
+      <p><strong>Que queda pendiente:</strong>${pendingLines ? "" : " Nada."}</p>${pendingLines ? `<ul class="due-list">${pendingLines}</ul>` : ""}
+      ${receipts ? `<table><thead><tr><th>Fecha del recibo</th><th>Recibo / Vto. aplicado</th><th>Como se pago / Descuentos</th><th>Aplicado a la operacion</th></tr></thead><tbody>${receipts}</tbody></table>`
+        : '<p>Sin recibos aplicados.</p>'}
+      ${otherApplied ? `<p>Otras imputaciones sin recibo en este detalle: <strong>${moneyValue(otherApplied / 100)}</strong>.</p>` : ""}
+    </section>`;
+  }).join("");
+  return `<section class="business-print-summary"><h2>Resumen por venta o compra</h2>
+    <table><thead><tr><th>Fecha</th><th>Operacion</th><th>Contraparte</th><th>Animales</th><th>Importe original</th><th>Aplicado</th><th>Liquidaci&oacute;n<br>pendiente</th><th>Efectivo<br>pendiente</th><th class="balance">Total<br>pendiente</th></tr></thead>
+      <tbody>${summaryRows}</tbody>
+      <tfoot><tr class="balance"><th scope="row" colspan="6">Totales del PDF</th>
+        <td class="amount"><strong>${moneyValue((totals.pending - totals.cash) / 100)}</strong></td>
+        <td class="amount"><strong>${moneyValue(totals.cash / 100)}</strong></td>
+        <td class="amount"><strong>${moneyValue(totals.pending / 100)}</strong></td></tr></tfoot>
+    </table>
+  </section>${sections}`;
+}
+
+function printCurrentAccountBusinessReport(rows, all, clientWords) {
+  const groups = currentAccountBusinessGroups(rows, all, state.cuenta.pagos || [], clientWords);
+  if (new Set(groups.map((group) => normalizeAccountName(group.cliente))).size > 1) {
+    window.alert("Ingrese el nombre completo del cliente para no mezclar cuentas en el PDF.");
+    return;
+  }
+  const popup = window.open("", "_blank", "width=1100,height=850");
+  if (!popup) return;
+  const client = $("#cc-client-search").value.trim();
+  const keyword = $("#cc-keyword-filter")?.value.trim();
+  const title = safePdfTitle("Estado_por_operacion", client, keyword);
+  popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+    <style>${currentAccountReportStyles()}
+      body{font-size:11px}header img{width:52px;height:52px}header{padding-bottom:6px}h1{font-size:18px}h2{font-size:13px;margin-top:10px}
+      table{font-size:10px;margin-top:5px}th,td{padding:4px 6px}.balance{background:#eef5f2}
+      .business-print-operation{margin-top:12px;border-top:1px solid #cbd7d4;break-inside:avoid}.business-print-operation h2{break-after:avoid}
+      .business-print-operation small{display:block;color:#52706b;margin-top:2px}.business-print-summary{break-inside:avoid}
+      .instrument-list,.due-list{margin:0;padding-left:15px}.instrument-list li,.due-list li{margin:0 0 2px}tr{break-inside:avoid}
+    </style></head><body><header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div>
+      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}${keyword ? ` | Filtro: ${escapeHtml(keyword)}` : ""}</p></div></header>${currentAccountBusinessPrintHtml(groups)}
+    <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
+  finishPrintPopup(popup);
 }
 
 function currentAccountImputationRowsHtml(movement, imputations, colspan = 9) {
@@ -7488,9 +8878,27 @@ function commissionistDetailReportRow(detail) {
   </tr>`;
 }
 
+function currentAccountOperationHeads(movement) {
+  const heads = Number(movement.cabezasOperacion || 0);
+  return movement.operacion && !movement.paymentId && Number.isSafeInteger(heads) && heads > 0 ? heads : 0;
+}
+
+function currentAccountOperationCell(movement, known, viewMode) {
+  const operation = escapeHtml(movement.operacion || "-");
+  const heads = currentAccountOperationHeads(movement);
+  if ((viewMode !== "CLIENTE" && viewMode !== "CONSIGNATARIA") || !heads) return operation;
+  if (known) {
+    const key = JSON.stringify([movement.operacion, normalizeAccountName(movement.cliente), Math.sign(movement.importe)]);
+    if (known.has(key)) return operation;
+    known.add(key);
+  }
+  return `${operation}<br><small>${plainNumberValue(heads)} ${heads === 1 ? "cabeza" : "cabezas"}</small>`;
+}
+
 function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode = "CLIENTE") {
   if (!rows.length) return `<tr><td colspan="10">Sin movimientos para los filtros aplicados.</td></tr>`;
   const renderedCommissionistGroups = new Set();
+  const operationsWithHeads = new Set();
   return rows.map((movement) => {
     const detail = commissionistDetailFromObservation(movement.observacion);
     const groupId = detail?.liquidacionId || "";
@@ -7551,7 +8959,7 @@ function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode 
       <td>${escapeHtml(movement.cliente || "-")}</td>
       <td>${escapeHtml(conceptDisplay)}</td>
       <td>${escapeHtml(movement.comprobante || "-")}</td>
-      <td>${escapeHtml(movement.operacion || "-")}</td>
+      <td>${currentAccountOperationCell(movement, operationsWithHeads, viewMode)}</td>
       <td class="amount ${amountDisplay.value < 0 ? "negative" : "positive"}">${amountDisplay.text}</td>
       <td class="amount">${imputed === null ? "-" : moneyValue(imputed)}</td>
       <td class="amount ${pending !== null && pending < 0 ? "negative" : "positive"}">${pending === null ? "-" : moneyValue(pending)}</td>
@@ -7594,9 +9002,24 @@ function currentAccountExpenseSummaryRows(rows) {
 function printCurrentAccountReport(forcedType = "") {
   const type = forcedType || $("#cc-report-type").value;
   const filters = getCurrentAccountReportFilters();
+  if (type === "VENCIMIENTOS") {
+    printCurrentAccountDueReport({ fromDuePanel: true });
+    return;
+  }
+  if (type === "OPERACIONES") {
+    if (filters.viewMode !== "CLIENTE" || !filters.words.length) {
+      window.alert("Seleccione un cliente para generar el estado por operacion.");
+      return;
+    }
+    const all = state.cuenta.movimientos || [];
+    printCurrentAccountBusinessReport(all.filter((movement) => matchesCurrentAccountReportFilters(movement, filters, true, true)), all, filters.words);
+    return;
+  }
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
-  const title = type === "SALDOS" ? "Estado de cuenta completo" : type === "VENCIMIENTOS" ? "Estado de cuenta - vencimientos pendientes" : "Estado de cuenta - movimientos pendientes";
+  const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
+  const title = buyerReceivablesOnly ? "Pendientes a recibir de la consignataria"
+    : type === "SALDOS" ? "Estado de cuenta completo" : "Estado de cuenta - movimientos pendientes";
   const allMovements = state.cuenta.movimientos || [];
   const rows = allMovements
     .filter((movement) => filters.statusFilter === "ANULADO" ? movement.estado === "ANULADO" : movement.estado !== "ANULADO")
@@ -7606,7 +9029,7 @@ function printCurrentAccountReport(forcedType = "") {
       if (commissionistSource) return !isCommissionistSourceLiquidated(movement);
       return !movement.paymentId && movement.estado !== "IMPUTADO";
     })
-    .filter((movement) => matchesCurrentAccountReportFilters(movement, filters, type === "VENCIMIENTOS" || filters.dueFilter !== "TODOS", filters.statusFilter !== "TODOS"))
+    .filter((movement) => matchesCurrentAccountReportFilters(movement, filters, filters.dueFilter !== "TODOS", filters.statusFilter !== "TODOS"))
     .sort((a, b) => {
       const dateA = parseDisplayDate(type === "SALDOS" ? a.fecha : a.vencimiento)?.getTime() || 0;
       const dateB = parseDisplayDate(type === "SALDOS" ? b.fecha : b.vencimiento)?.getTime() || 0;
@@ -7625,7 +9048,7 @@ function printCurrentAccountReport(forcedType = "") {
   const imputationsByMovement = currentAccountImputationsByMovement();
   const balances = new Map();
   rows.forEach((movement) => {
-    if (!movement.paymentId) {
+    if (!movement.paymentId && !(filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement))) {
       balances.set(movement.cliente, (balances.get(movement.cliente) || 0) + pendingSignedAmount(movement));
     }
   });
@@ -7642,7 +9065,7 @@ function printCurrentAccountReport(forcedType = "") {
     })
     .filter((item) => Math.abs(item.saldo) > 0.01 || Math.abs(item.total) > 0.01)
     .sort((a, b) => Math.abs(b.total || 0) - Math.abs(a.total || 0) || Math.abs(b.saldo) - Math.abs(a.saldo));
-  const balancesTable = type === "SALDOS" ? `<h2>Saldo por cliente</h2><table class="compact"><thead><tr><th>Cliente</th><th>Saldo interno</th><th>Disponible a cobrar</th><th>Comision s/facturado</th><th>Comision s/efectivo</th><th>Total comision</th></tr></thead><tbody>${balanceRows.length ? balanceRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.saldo < 0 ? "negative" : "positive"}">${moneyValue(item.saldo)}</td><td class="amount positive">${item.saldo < -0.01 ? moneyValue(Math.abs(item.saldo)) : "-"}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${Math.abs(item.total) > 0.01 ? moneyValue(item.total) : "-"}</td></tr>`).join("") : `<tr><td colspan="6">Sin saldos para los filtros aplicados.</td></tr>`}</tbody></table>` : "";
+  const balancesTable = type === "SALDOS" && !buyerReceivablesOnly ? `<h2>Saldo por cliente</h2><table class="compact"><thead><tr><th>Cliente</th><th>Saldo interno</th><th>Disponible a cobrar</th><th>Comision s/facturado</th><th>Comision s/efectivo</th><th>Total comision</th></tr></thead><tbody>${balanceRows.length ? balanceRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.saldo < 0 ? "negative" : "positive"}">${moneyValue(item.saldo)}</td><td class="amount positive">${item.saldo < -0.01 ? moneyValue(Math.abs(item.saldo)) : "-"}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${Math.abs(item.total) > 0.01 ? moneyValue(item.total) : "-"}</td></tr>`).join("") : `<tr><td colspan="6">Sin saldos para los filtros aplicados.</td></tr>`}</tbody></table>` : "";
   const commissionsTable = commissionRows.length ? `<h2>Comisiones pendientes</h2><table class="compact"><thead><tr><th>Cliente / productor</th><th>Sobre facturado</th><th>Sobre efectivo</th><th>Total pendiente</th></tr></thead><tbody>${commissionRows.map((item) => `<tr><td>${escapeHtml(item.cliente)}</td><td class="amount ${item.facturado < 0 ? "negative" : "positive"}">${Math.abs(item.facturado) > 0.01 ? moneyValue(item.facturado) : "-"}</td><td class="amount ${item.efectivo < 0 ? "negative" : "positive"}">${Math.abs(item.efectivo) > 0.01 ? moneyValue(item.efectivo) : "-"}</td><td class="amount ${item.total < 0 ? "negative" : "positive"}">${moneyValue(item.total)}</td></tr>`).join("")}<tr><th>Total comisiones</th><th class="amount ${commissionTotals.facturado < 0 ? "negative" : "positive"}">${moneyValue(commissionTotals.facturado)}</th><th class="amount ${commissionTotals.efectivo < 0 ? "negative" : "positive"}">${moneyValue(commissionTotals.efectivo)}</th><th class="amount ${commissionTotal < 0 ? "negative" : "positive"}">${moneyValue(commissionTotal)}</th></tr></tbody></table>` : "";
   const expensesTable = type === "SALDOS" && filters.viewMode === "CLIENTE" && expenseRows.length ? `<h2>Gastos / descuentos incluidos</h2><table class="compact"><thead><tr><th>Concepto</th><th>Cantidad</th><th>Total descontado</th></tr></thead><tbody>${expenseRows.map((item) => `<tr><td>${escapeHtml(item.concept)}</td><td>${item.count}</td><td class="amount negative">-${moneyValue(item.total)}</td></tr>`).join("")}<tr><th colspan="2">Total gastos / descuentos</th><th class="amount negative">-${moneyValue(clientNetSummary.discounts)}</th></tr></tbody></table>` : "";
 
@@ -7657,12 +9080,18 @@ function printCurrentAccountReport(forcedType = "") {
   const issuedAt = new Date();
   const issuedFileDate = `${issuedAt.getFullYear()}-${String(issuedAt.getMonth() + 1).padStart(2, "0")}-${String(issuedAt.getDate()).padStart(2, "0")}`;
   const pdfTitle = safePdfTitle(title, filterLabel, issuedFileDate);
-  const clientSummaryCards = type === "SALDOS" && filters.viewMode === "CLIENTE"
+  const informationalBalance = filters.viewMode === "CONSIGNATARIA"
+    ? rows.filter((movement) => isConsigneeInformationalDue(movement) && !isConsigneeBuyerReceivable(movement))
+      .reduce((sum, movement) => sum + Math.abs(pendingSignedAmount(movement)), 0)
+    : pendingBalance;
+  const consigneeReceivablesCard = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION"
+    ? `<div class="net-card"><span>A recibir de la consignataria</span><strong>${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : "";
+  const clientSummaryCards = buyerReceivablesOnly ? "" : type === "SALDOS" && filters.viewMode === "CLIENTE"
     ? `<div><span>A cobrar por ventas</span><strong class="positive">${moneyValue(clientNetSummary.toCollect)}</strong></div><div><span>Gastos / descuentos</span><strong class="negative">-${moneyValue(clientNetSummary.discounts)}</strong></div><div class="net-card"><span>Disponible neto</span><strong class="${clientNetSummary.net >= 0 ? "positive" : "negative"}">${moneyValue(clientNetSummary.net)}</strong></div>`
-    : `<div><span>${filters.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes" : "Saldo pendiente real"}</span><strong>${moneyValue(accountBalance)}</strong></div><div><span>${filters.viewMode === "CONSIGNATARIA" ? "Vencimientos informativos" : "Saldo pendiente"}</span><strong>${moneyValue(pendingBalance)}</strong></div>`;
+    : `<div><span>${filters.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes" : "Saldo pendiente real"}</span><strong>${moneyValue(accountBalance)}</strong></div><div><span>${filters.viewMode === "CONSIGNATARIA" ? "Vencimientos informativos (sin netear)" : "Saldo pendiente"}</span><strong>${moneyValue(informationalBalance)}</strong></div>`;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(pdfTitle)}</title><style>${currentAccountReportStyles()}</style></head><body>
   <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${escapeHtml(title)}</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(issuedAt.toLocaleDateString("es-AR"))}</p></div></header>
-  <div class="summary"><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>Periodo</span><strong>${escapeHtml(periodLabel)}</strong></div>${clientSummaryCards}<div><span>Total imputado</span><strong>${moneyValue(applied)}</strong></div><div><span>Comisiones pendientes</span><strong>${moneyValue(commissionTotal)}</strong></div></div>
+  <div class="summary"><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>Periodo</span><strong>${escapeHtml(periodLabel)}</strong></div>${consigneeReceivablesCard}${clientSummaryCards}${buyerReceivablesOnly ? "" : `<div><span>Total imputado</span><strong>${moneyValue(applied)}</strong></div><div><span>Comisiones pendientes</span><strong>${moneyValue(commissionTotal)}</strong></div>`}</div>
   ${balancesTable}
   ${expensesTable}
   ${commissionsTable}
@@ -7679,6 +9108,43 @@ function dueDateInRange(movement, from, to) {
   if (from && due < dateOnly(from)) return false;
   if (to && due > dateOnly(to)) return false;
   return true;
+}
+
+function currentAccountDueIsOverdue(value, today = dateOnly(new Date())) {
+  const date = parseDisplayDate(value);
+  return Boolean(date && dateOnly(date) < today);
+}
+
+function matchesCurrentAccountDuePeriod(movement, range, status, today) {
+  if (!dueDateInRange(movement, range.from, range.to)) return false;
+  const overdue = currentAccountDueIsOverdue(movement.vencimiento, today);
+  return status === "VENCIDOS" ? overdue : status === "A_VENCER" ? !overdue : true;
+}
+
+function currentAccountDueTotals(rows, today = dateOnly(new Date()), amountForRow = signedPendingAmount) {
+  const totals = { overdue: { collect: 0, pay: 0 }, upcoming: { collect: 0, pay: 0 } };
+  for (const row of rows) {
+    const amount = Math.round(amountForRow(row) * 100);
+    const bucket = currentAccountDueIsOverdue(row.vencimiento, today) ? totals.overdue : totals.upcoming;
+    if (amount > 0) bucket.collect += amount;
+    else bucket.pay -= amount;
+  }
+  return totals;
+}
+
+function renderCurrentAccountDueSummary(rows, shownCount, client, range) {
+  const { overdue, upcoming } = currentAccountDueTotals(rows, undefined, (row) => currentAccountMovementAmountForDisplay(row, null).value);
+  const format = (cents) => moneyValue(cents / 100);
+  $("#cc-due-summary-client").textContent = client;
+  $("#cc-due-summary-period").textContent = currentAccountDuePanelRangeLabel(range) || "Todos los vencimientos";
+  $("#cc-due-summary-count").textContent = shownCount < rows.length
+    ? `${shownCount} de ${rows.length} vencimientos en pantalla. Totales de todo el filtro.`
+    : `${rows.length} vencimiento${rows.length === 1 ? "" : "s"}`;
+  $("#cc-due-summary-total").textContent = `A cobrar ${format(overdue.collect + upcoming.collect)} | A pagar ${format(overdue.pay + upcoming.pay)}`;
+  $("#cc-due-summary-overdue-collect").textContent = `A cobrar ${format(overdue.collect)}`;
+  $("#cc-due-summary-overdue-pay").textContent = `A pagar ${format(overdue.pay)}`;
+  $("#cc-due-summary-upcoming-collect").textContent = `A cobrar ${format(upcoming.collect)}`;
+  $("#cc-due-summary-upcoming-pay").textContent = `A pagar ${format(upcoming.pay)}`;
 }
 
 function getCurrentAccountDuePanelRange() {
@@ -7698,6 +9164,134 @@ function getDashboardDueReportRange() {
 function currentAccountDuePanelRangeLabel(range) {
   if (!range.from && !range.to) return "";
   return `${range.from ? formatDisplayDate(range.from) : "inicio"} a ${range.to ? formatDisplayDate(range.to) : "fin"}`;
+}
+
+let currentAccountExcelLibrary;
+function loadCurrentAccountExcel() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  if (!currentAccountExcelLibrary) {
+    currentAccountExcelLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/vendor/exceljs-4.4.0.min.js";
+      script.onload = () => window.ExcelJS ? resolve(window.ExcelJS) : reject(new Error("No se pudo iniciar Excel."));
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("No se pudo cargar el exportador de Excel."));
+      };
+      document.head.append(script);
+    }).catch((error) => {
+      currentAccountExcelLibrary = undefined;
+      throw error;
+    });
+  }
+  return currentAccountExcelLibrary;
+}
+
+function currentAccountExcelDate(value) {
+  const date = parseDisplayDate(value);
+  return date ? new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())) : null;
+}
+
+function buildCurrentAccountExcel(ExcelJS, selection, type) {
+  const workbook = new ExcelJS.Workbook();
+  const moneyFormat = '#,##0.00;[Red]-#,##0.00';
+  const due = type === "VENCIMIENTOS";
+  const groups = !due && selection.operationsLayout
+    ? currentAccountBusinessGroups(selection.movements, selection.allMovements, state.cuenta.pagos || [], selection.words)
+    : null;
+  const summary = workbook.addWorksheet("Resumen");
+  const detail = workbook.addWorksheet(due ? "Vencimientos" : groups ? "Operaciones" : "Estado por cliente", {
+    views: [{ state: "frozen", ySplit: 1 }]
+  });
+  const styleHeader = (row) => {
+    row.font = { bold: true, color: { argb: "FFFFFFFF" } };
+    row.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF173632" } };
+  };
+  const writeDetail = (columns, rows) => {
+    detail.columns = columns.map(([header, width, format]) => ({ header, width, ...(format ? { style: { numFmt: format } } : {}) }));
+    for (const row of rows) detail.addRow(row);
+    detail.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    styleHeader(detail.getRow(1));
+  };
+  const dateFormat = "dd/mm/yyyy";
+  const rows = due ? selection.due : selection.movements;
+  const amount = (row) => currentAccountMovementAmountForDisplay(row, null, selection.viewMode).value;
+  summary.columns = [{ width: 35 }, { width: 44 }, { width: 22 }];
+  summary.addRow([due ? "Vencimientos pendientes" : groups ? "Estado por operacion" : "Estado por cliente"]);
+  styleHeader(summary.getRow(1));
+  summary.addRow(["Cliente / filtro", selection.selectedClient]);
+  summary.addRow([due ? "Rango de vencimiento" : "Rango de operacion",
+    currentAccountDuePanelRangeLabel(due ? selection.dueRange : selection.operationRange) || "Sin limite de fechas"]);
+  if (selection.conceptFilter === "EFECTIVO") summary.addRow(["Concepto", "Solo efectivo"]);
+  if (selection.conceptFilter === "COBRO_CONSIGNATARIA") summary.addRow(["Concepto", "A recibir de la consignataria"]);
+  summary.addRow([groups ? "Operaciones" : "Movimientos", groups ? groups.length : rows.length]);
+  summary.addRow([]);
+  if (due) {
+    const { overdue, upcoming } = currentAccountDueTotals(rows, undefined, amount);
+    styleHeader(summary.addRow(["Vencimiento", "A cobrar ($)", "A pagar ($)"]));
+    for (const [label, collect, pay] of [
+      ["Vencidos", overdue.collect, overdue.pay], ["Hoy y por vencer", upcoming.collect, upcoming.pay],
+      ["Total", overdue.collect + upcoming.collect, overdue.pay + upcoming.pay]
+    ]) {
+      const row = summary.addRow([label, collect / 100, pay / 100]);
+      row.getCell(2).numFmt = row.getCell(3).numFmt = moneyFormat;
+      if (label === "Total") row.font = { bold: true };
+    }
+    const sorted = [...rows].sort((a, b) => (currentAccountExcelDate(a.vencimiento)?.getTime() || 0) - (currentAccountExcelDate(b.vencimiento)?.getTime() || 0));
+    writeDetail([["Vencimiento", 15, dateFormat], ["Estado", 19], ["Cliente", 32], ["Concepto", 72], ["Comprobante", 36],
+      ["Operacion", 15], ["Animales", 11], ["A cobrar ($)", 20, moneyFormat], ["A pagar ($)", 20, moneyFormat]], sorted.map((row) => {
+      const value = amount(row);
+      return [currentAccountExcelDate(row.vencimiento), currentAccountDueIsOverdue(row.vencimiento) ? "Vencido" : "Hoy o por vencer",
+        row.cliente || "", currentAccountConceptText(row, selection.viewMode), row.comprobante || "", row.operacion || "",
+        currentAccountOperationHeads(row) || null, value > 0 ? value : null, value < 0 ? -value : null];
+    }));
+  } else if (groups) {
+    const pending = groups.reduce((sum, group) => sum + group.pending, 0) / 100;
+    summary.addRow(["Total pendiente ($)", pending]).getCell(2).numFmt = moneyFormat;
+    writeDetail([["Fecha", 15, dateFormat], ["Operacion", 15], ["Tipo", 12], ["Cliente", 30], ["Contraparte", 30], ["Animales", 11],
+      ["Importe original ($)", 21, moneyFormat], ["Aplicado ($)", 20, moneyFormat], ["Pendiente ($)", 20, moneyFormat]],
+    groups.map((group) => [currentAccountExcelDate(group.fecha), group.id, group.type, group.cliente, group.counterpart || "",
+      group.heads || null, group.original / 100, group.applied / 100, group.pending / 100]));
+  } else {
+    if (selection.conceptFilter !== "COBRO_CONSIGNATARIA") {
+      const label = selection.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes ($)" : "Saldo del filtro ($)";
+      summary.addRow([label, selection.balance]).getCell(2).numFmt = moneyFormat;
+    }
+    if (selection.viewMode === "CONSIGNATARIA" && selection.conceptFilter !== "COMISION") {
+      summary.addRow(["A recibir de la consignataria ($)", consigneeBuyerReceivableTotal(rows)]).getCell(2).numFmt = moneyFormat;
+    }
+    writeDetail([["Fecha", 15, dateFormat], ["Vencimiento", 15, dateFormat], ["Cliente", 32], ["Concepto", 72], ["Comprobante", 36],
+      ["Operacion", 15], ["Animales", 11], ["Importe original ($)", 21, moneyFormat], ["Imputado ($)", 20, moneyFormat],
+      ["Pendiente ($)", 20, moneyFormat], ["Estado", 22]], rows.map((row) => [
+      currentAccountExcelDate(row.fecha), currentAccountExcelDate(row.vencimiento), row.cliente || "",
+      currentAccountConceptText(row, selection.viewMode), row.comprobante || "", row.operacion || "", currentAccountOperationHeads(row) || null,
+      Number(row.importe || 0), row.paymentId ? null : Math.sign(row.importe) * Number(row.importeImputado || 0),
+      row.paymentId ? null : amount(row), currentAccountMovementStatusForDisplay(row, selection.viewMode)
+    ]));
+  }
+  return workbook;
+}
+
+async function downloadCurrentAccountExcel(event, type) {
+  const button = event.currentTarget;
+  const selection = state.currentAccountExport;
+  if (!selection || button.disabled) return;
+  if (type !== "VENCIMIENTOS" && selection.operationsLayout && !selection.words.length) {
+    window.alert("Seleccione un cliente para descargar el estado por operacion.");
+    return;
+  }
+  button.disabled = true;
+  try {
+    const ExcelJS = await loadCurrentAccountExcel();
+    const buffer = await buildCurrentAccountExcel(ExcelJS, selection, type).xlsx.writeBuffer();
+    const title = type === "VENCIMIENTOS" ? "Vencimientos" : "Cuenta_corriente";
+    downloadTextFile(`${safePdfTitle(title, selection.selectedClient, dateToInputValue(new Date()))}.xlsx`, buffer,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  } catch (error) {
+    window.alert(`No se pudo descargar el Excel: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function dueReportRangeLabel(range) {
@@ -7771,17 +9365,21 @@ function printCurrentAccountDueReport(options = {}) {
         conceptFilter: "TODOS"
       }
     : currentFilters;
+  const buyerReceivablesOnly = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter === "COBRO_CONSIGNATARIA";
+  const cashOnly = filters.conceptFilter === "EFECTIVO";
   const quickRange = dueReportQuickRange(options.range);
   const hasForcedRange = Boolean(quickRange.dateFrom || quickRange.dateTo);
   const customRange = options.customRange || {};
   const hasCustomRange = Boolean(customRange.from || customRange.to);
   const panelRange = getCurrentAccountDuePanelRange();
+  const panelStatus = options.fromDuePanel ? $("#cc-due-period-status").value : "TODOS";
   const hasPanelRange = Boolean(panelRange.from || panelRange.to);
   const effectiveFilters = {
     ...filters,
-    dateFrom: quickRange.dateFrom || customRange.from || panelRange.from || filters.dateFrom,
-    dateTo: quickRange.dateTo || customRange.to || panelRange.to || filters.dateTo,
-    dueFilter: (hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS" : filters.dueFilter === "TODOS" && !filters.dateFrom && !filters.dateTo ? "7" : filters.dueFilter
+    dateFrom: options.fromDuePanel ? panelRange.from : quickRange.dateFrom || customRange.from || panelRange.from || filters.dateFrom,
+    dateTo: options.fromDuePanel ? panelRange.to : quickRange.dateTo || customRange.to || panelRange.to || filters.dateTo,
+    dueFilter: (options.fromDuePanel || hasForcedRange || hasCustomRange || hasPanelRange) ? "TODOS"
+      : !buyerReceivablesOnly && filters.dueFilter === "TODOS" && !filters.dateFrom && !filters.dateTo ? "7" : filters.dueFilter
   };
   const baseFilters = { ...effectiveFilters, dateFrom: null, dateTo: null };
   const rows = (state.cuenta.movimientos || [])
@@ -7793,8 +9391,9 @@ function printCurrentAccountDueReport(options = {}) {
     })
     .filter((movement) => String(movement.origen || "").toUpperCase() !== "COMISION")
     .filter((movement) => filters.viewMode !== "COMISIONISTA" || !isCommissionistSourceOperation(movement) || !isCommissionistSourceLiquidated(movement))
-    .filter((movement) => matchesCurrentAccountReportFilters(movement, baseFilters, true, filters.statusFilter !== "TODOS"))
-    .filter((movement) => dueDateInRange(movement, effectiveFilters.dateFrom, effectiveFilters.dateTo))
+    .filter((movement) => matchesCurrentAccountReportFilters(movement, baseFilters, true,
+      options.fromDuePanel ? buyerReceivablesOnly && filters.statusFilter !== "TODOS" : filters.statusFilter !== "TODOS"))
+    .filter((movement) => matchesCurrentAccountDuePeriod(movement, { from: effectiveFilters.dateFrom, to: effectiveFilters.dateTo }, panelStatus))
     .sort((a, b) => {
       const dateA = parseDisplayDate(a.vencimiento)?.getTime() || 0;
       const dateB = parseDisplayDate(b.vencimiento)?.getTime() || 0;
@@ -7802,11 +9401,13 @@ function printCurrentAccountDueReport(options = {}) {
     });
   const groups = new Map();
   rows.forEach((movement) => {
+    const buyerReceivable = filters.viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement);
     const key = [
       movement.vencimiento || "",
       movement.operacion || movement.id || "",
       movement.cliente || "",
-      movement.comprobante || ""
+      movement.comprobante || "",
+      buyerReceivable
     ].join("|");
     if (!groups.has(key)) {
       groups.set(key, {
@@ -7820,14 +9421,17 @@ function printCurrentAccountDueReport(options = {}) {
         comprobantes: new Set(),
         comprobante: movement.comprobante || "",
         operacion: movement.operacion || "",
+        cabezasOperacion: 0,
+        buyerReceivable,
         factura: 0,
         efectivo: 0
       });
     }
     const item = groups.get(key);
+    item.cabezasOperacion = Math.max(item.cabezasOperacion, currentAccountOperationHeads(movement));
     const commissionistSource = filters.viewMode === "COMISIONISTA" && isCommissionistSourceOperation(movement);
     const amount = commissionistSource ? Number(movement.importeComision || 0) : signedPendingAmount(movement);
-    item.conceptos.add(commissionistSource ? currentAccountConceptText(movement, filters.viewMode) : dueReportBusinessLabel(movement));
+    item.conceptos.add(commissionistSource || buyerReceivable ? currentAccountConceptText(movement, filters.viewMode) : dueReportBusinessLabel(movement));
     if (movement.vendedor) item.contrapartes.add(`V: ${movement.vendedor}`);
     if (movement.comprador) item.contrapartes.add(`C: ${movement.comprador}`);
     if (movement.consignataria) item.contrapartes.add(`Consig.: ${movement.consignataria}`);
@@ -7842,6 +9446,7 @@ function printCurrentAccountDueReport(options = {}) {
     comprobante: Array.from(row.comprobantes).filter(Boolean).join(" / ") || row.comprobante || "-"
   }));
   const totals = dueRows.reduce((acc, row) => {
+    if (row.buyerReceivable) return acc;
     acc.factura += Number(row.factura || 0);
     acc.efectivo += Number(row.efectivo || 0);
     const total = Number(row.factura || 0) + Number(row.efectivo || 0);
@@ -7857,8 +9462,14 @@ function printCurrentAccountDueReport(options = {}) {
   const customPeriodLabel = dueReportRangeLabel(customRange);
   const periodLabel = effectiveFilters.dateFrom || effectiveFilters.dateTo
     ? `${effectiveFilters.dateFrom ? formatDisplayDate(effectiveFilters.dateFrom) : "inicio"} a ${effectiveFilters.dateTo ? formatDisplayDate(effectiveFilters.dateTo) : "fin"}`
-    : effectiveFilters.dueFilter === "7" ? "Proximos 7 dias" : $("#cc-due-filter option:checked").textContent;
+    : options.fromDuePanel ? "Todos los vencimientos" : effectiveFilters.dueFilter === "7" ? "Proximos 7 dias" : $("#cc-due-filter option:checked").textContent;
   const finalPeriodLabel = quickRange.label || customPeriodLabel || panelPeriodLabel || periodLabel;
+  const dueStatusLabel = panelStatus === "VENCIDOS" ? "Vencidos" : panelStatus === "A_VENCER" ? "Hoy y por vencer" : "Vencidos y por vencer";
+  const cashCards = cashOnly ? Object.entries(currentAccountDueTotals(rows)).map(([status, bucket]) => {
+    const label = status === "overdue" ? "Vencido" : "Hoy y por vencer";
+    return `<div><span>${label} a cobrar</span><strong class="receivable">${moneyValue(bucket.collect / 100)}</strong></div>
+      <div><span>${label} a pagar</span><strong class="payable">${moneyValue(bucket.pay / 100)}</strong></div>`;
+  }).join("") : "";
   const rowsByDate = new Map();
   dueRows.forEach((row) => {
     const key = row.vencimiento || "Sin fecha";
@@ -7868,19 +9479,23 @@ function printCurrentAccountDueReport(options = {}) {
   const dueRowsHtml = rowsByDate.size
     ? Array.from(rowsByDate.entries()).map(([date, dateRows]) => {
         const dateTotals = dateRows.reduce((acc, row) => {
+          if (row.buyerReceivable) return acc;
           const total = Number(row.factura || 0) + Number(row.efectivo || 0);
           if (total > 0) acc.cobrar += total;
           if (total < 0) acc.pagar += Math.abs(total);
           return acc;
         }, { cobrar: 0, pagar: 0 });
         const dateSummary = [
+          dateRows.some((row) => row.buyerReceivable)
+            ? `A recibir via consignataria ${moneyValue(dateRows.filter((row) => row.buyerReceivable).reduce((sum, row) => sum + row.factura + row.efectivo, 0))}` : "",
           dateTotals.cobrar ? `A cobrar ${moneyValue(dateTotals.cobrar)}` : "",
           dateTotals.pagar ? `A pagar ${moneyValue(dateTotals.pagar)}` : ""
         ].filter(Boolean).join(" | ") || "Sin saldo";
-        return `<tr class="date-row"><td colspan="6">${escapeHtml(date)} - ${escapeHtml(dateSummary)}</td></tr>${dateRows.map((row) => {
+        const statusLabel = cashOnly ? (currentAccountDueIsOverdue(date) ? " | Vencido" : " | Hoy o por vencer") : "";
+        return `<tr class="date-row"><td colspan="${cashOnly ? 4 : 6}">${escapeHtml(date)}${statusLabel} - ${escapeHtml(dateSummary)}</td></tr>${dateRows.map((row) => {
           const rowClass = row.efectivo ? "cash-row" : "";
           const total = Number(row.factura || 0) + Number(row.efectivo || 0);
-          const direction = dueReportDirection(total);
+          const direction = row.buyerReceivable ? { label: "A recibir", className: "receivable" } : dueReportDirection(total);
           const role = dueReportClientRole(row);
           const business = [
             row.concepto || "-",
@@ -7890,22 +9505,25 @@ function printCurrentAccountDueReport(options = {}) {
           ].filter(Boolean).join(" | ");
           return `<tr class="${rowClass}">
             <td class="client"><strong>${escapeHtml(row.cliente || "-")}</strong>${role ? `<span class="muted">${escapeHtml(role)}</span>` : ""}</td>
-            <td class="business">${escapeHtml(business)}${row.operacion ? `<br><span class="small">Operacion ${escapeHtml(row.operacion)}</span>` : ""}</td>
-            <td class="amount">${row.factura ? dueReportAbsMoney(row.factura) : "-"}</td>
-            <td class="amount">${row.efectivo ? dueReportAbsMoney(row.efectivo) : "-"}</td>
+            <td class="business">${escapeHtml(business)}${row.operacion ? `<br><span class="small">Operacion ${currentAccountOperationCell(row, null, filters.viewMode)}</span>` : ""}</td>
+            ${cashOnly ? "" : `<td class="amount">${row.factura ? dueReportAbsMoney(row.factura) : "-"}</td>
+            <td class="amount">${row.efectivo ? dueReportAbsMoney(row.efectivo) : "-"}</td>`}
             <td class="amount ${direction.className}"><span class="direction">${escapeHtml(direction.label)}</span><br>${dueReportAbsMoney(total)}</td>
             <td>${escapeHtml(row.comprobante || "-")}</td>
           </tr>`;
         }).join("")}`;
       }).join("")
-    : `<tr><td colspan="6">Sin vencimientos para el periodo.</td></tr>`;
+    : `<tr><td colspan="${cashOnly ? 4 : 6}">Sin vencimientos para el periodo.</td></tr>`;
   const popup = window.open("", "_blank", "width=1100,height=850");
   if (!popup) return;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(safePdfTitle("Vencimientos", finalPeriodLabel))}</title><style>${dueReportExecutiveStyles()}</style></head><body>
-  <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>Reporte de vencimientos</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div></header>
-  <div class="summary"><div><span>Periodo</span><strong>${escapeHtml(finalPeriodLabel)}</strong></div><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div><div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div><div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
+  <header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div><h1>${cashOnly ? "Vencimientos de efectivo" : "Reporte de vencimientos"}</h1><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p><p>Emitido: ${escapeHtml(new Date().toLocaleDateString("es-AR"))}</p></div></header>
+  <div class="summary"><div><span>Periodo</span><strong>${escapeHtml(finalPeriodLabel)}</strong></div><div><span>Filtro</span><strong>${escapeHtml(filterLabel)}</strong></div>
+    ${filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION" ? `<div><span>A recibir de la consignataria</span><strong class="receivable">${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : ""}
+    ${cashOnly ? cashCards : buyerReceivablesOnly ? "" : `<div><span>A cobrar</span><strong class="receivable">${moneyValue(totals.cobrar)}</strong></div><div><span>A pagar</span><strong class="payable">${moneyValue(totals.pagar)}</strong></div>`}<div><span>Movimientos</span><strong>${dueRows.length}</strong></div></div>
+  ${options.fromDuePanel ? `<p>${escapeHtml(dueStatusLabel)}</p>` : ""}
   <h2>Agenda resumida</h2>
-  <table><thead><tr><th style="width:18%">Cliente</th><th style="width:35%">Negocio</th><th style="width:11%">Facturado</th><th style="width:11%">Efectivo</th><th style="width:12%">Total</th><th style="width:13%">Comprobante</th></tr></thead><tbody>${dueRowsHtml}</tbody></table>
+  <table><thead><tr><th style="width:18%">Cliente</th><th style="width:${cashOnly ? 57 : 35}%">Negocio</th>${cashOnly ? "" : '<th style="width:11%">Facturado</th><th style="width:11%">Efectivo</th>'}<th style="width:12%">${cashOnly ? "Efectivo pendiente" : "Total"}</th><th style="width:13%">Comprobante</th></tr></thead><tbody>${dueRowsHtml}</tbody></table>
   <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
   finishPrintPopup(popup);
 }
@@ -8171,9 +9789,12 @@ function exportCurrentAccountCalendarCsv() {
 
 async function saveCurrentAccountPayment(printReceipt = false) {
   try {
-    const amount = numberValue("#cc-payment-amount");
     const paymentType = $("#cc-payment-type").value;
     const selectedRows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
+    const selectedOrigin = paymentType === "COMPENSACION" ? selectedCompensationOrigin() : null;
+    const plan = paymentType === "COMPENSACION" ? planSelectedCompensation(selectedRows, selectedOrigin) : null;
+    if (plan?.fromFund && !plan.applications.length) throw new Error("Seleccione al menos un vencimiento y un fondo con saldo.");
+    const amount = plan?.fromFund ? plan.signed : numberValue("#cc-payment-amount");
     const expenseInstrumentTotal = paymentType === "PAGO"
       ? currentPaymentInstruments.filter((item) => item.aplicacion === "GASTO").reduce((sum, item) => sum + Number(item.importe || 0), 0)
       : 0;
@@ -8186,14 +9807,14 @@ async function saveCurrentAccountPayment(printReceipt = false) {
     const accountImpactAmount = paymentType === "PAGO" ? amount - expenseInstrumentTotal : amount;
     if (accountImpactAmount < -0.01) throw new Error("Los instrumentos aplicados a gastos no pueden superar el total del pago.");
     const selectedSignedTotal = paymentType === "COMPENSACION"
-      ? compensationAppliedSignedTotal(selectedRows)
+      ? plan.signed
       : selectedRows.reduce((sum, row) => sum + Number(row.signedPending || 0), 0);
     const fundSource = paymentType === "FONDO" ? selectedFundSource() : null;
     if (paymentType === "FONDO" && !fundSource) {
       throw new Error("Seleccione la transferencia o instrumento que recibio directamente el cliente.");
     }
     const compensationOrigin = paymentType === "COMPENSACION"
-      ? selectedCompensationOrigin()
+      ? selectedOrigin
       : paymentType === "FONDO"
         ? {
             id: `FONDO:${fundSource.paymentId}:${fundSource.instrumentId}`,
@@ -8227,7 +9848,9 @@ async function saveCurrentAccountPayment(printReceipt = false) {
         sourcePaymentId: fundSource?.paymentId,
         sourceInstrumentId: fundSource?.instrumentId,
         instrumentos: currentPaymentInstruments,
-        imputaciones: paymentType === "FONDO" ? [] : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amount, paymentType),
+        imputaciones: paymentType === "FONDO" ? [] : plan
+          ? plan.applications
+          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amount, paymentType),
         contrapartida: $("#cc-counterparty-enabled").checked ? {
           tipo: $("#cc-counterparty-type").value,
           cliente: $("#cc-counterparty-client").value,
@@ -8348,12 +9971,13 @@ function commissionistAccountMovementApplies(movement, commissionist) {
     || origin === "COMISION"
     || concept.includes("comision");
   if (!isCommissionLike) return false;
+  const detailCommissionist = normalizeSearch(commissionistDetailFromObservation(movement.observacion)?.comisionista || "");
+  if (detailCommissionist) return detailCommissionist === key;
   if (origin === "CONSIGNATARIA") {
     return normalizeSearch(movement.cliente) === key
       || normalizeSearch(movement.consignataria) === key;
   }
-  return normalizeSearch(movement.cliente) === key
-    || normalizeSearch(movement.comisionista) === key;
+  return normalizeSearch(movement.comisionista) === key;
 }
 
 function commissionistAccountOperationIds(commissionist) {
@@ -8777,12 +10401,22 @@ async function generateClientCommissionInvoice() {
 
 function selectedCurrentAccountImputationRows(selector) {
   return $all(selector).flatMap((checkbox) => {
+    const available = Number(checkbox.dataset.ccPending || 0);
+    const amountInput = checkbox.closest("tr")?.querySelector("[data-cc-apply-amount]");
+    const requested = amountInput ? Math.min(Math.max(parseMoneyInput(amountInput.value), 0), available) : available;
     if (checkbox.dataset.ccGroupItems) {
       try {
-        return JSON.parse(decodeURIComponent(checkbox.dataset.ccGroupItems)).map((item) => ({
+        const items = JSON.parse(decodeURIComponent(checkbox.dataset.ccGroupItems)).map((item) => ({
           movementId: item.movementId,
           pending: Number(item.pending || 0),
           signedPending: Number(item.signedPending || item.pending || 0)
+        }));
+        const allocated = allocateCurrentAccountRows(items, requested);
+        const source = new Map(items.map((item) => [String(item.movementId), item]));
+        return allocated.map((item) => ({
+          movementId: item.movementId,
+          pending: item.importe,
+          signedPending: Math.sign(Number(source.get(String(item.movementId))?.signedPending || 0)) * item.importe
         }));
       } catch (error) {
         return [];
@@ -8790,8 +10424,8 @@ function selectedCurrentAccountImputationRows(selector) {
     }
     return [{
       movementId: checkbox.dataset.ccImpute || checkbox.dataset.ccCounterpartyImpute,
-      pending: Number(checkbox.dataset.ccPending || 0),
-      signedPending: Number(checkbox.dataset.ccSignedPending || 0)
+      pending: requested,
+      signedPending: Math.sign(Number(checkbox.dataset.ccSignedPending || 0)) * requested
     }];
   }).filter((item) => item.movementId && item.pending > 0);
 }
@@ -8987,7 +10621,7 @@ function renderOperaciones() {
         <td>${escapeHtml(operation.comprador || operation.consignataria || "-")}</td>
         <td>${escapeHtml(operation.total || "-")}</td>
         <td>${escapeHtml(statusInfo.label.toUpperCase())}</td>
-        <td>${statusInfo.annulled ? '<span class="subtle">Sin acciones</span>' : statusInfo.derived ? `<div class="operation-row-actions"><span class="subtle">Registro comercial</span><button type="button" class="operation-action-button operation-action-reactivate" data-reactivate-operation="${escapeHtml(operation.id)}" title="Reactivar operacion" aria-label="Reactivar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8634;</span></button></div>` : `<div class="operation-row-actions"><button type="button" class="operation-action-button operation-action-open" data-open-sale="${escapeHtml(operation.id)}" title="Continuar operacion" aria-label="Continuar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8594;</span></button>${statusInfo.pending ? `<button type="button" class="operation-action-button operation-action-derive" data-derive-operation="${escapeHtml(operation.id)}" title="Derivar a movimiento externo" aria-label="Derivar operacion ${escapeHtml(operation.id)} a movimiento externo"><span aria-hidden="true">&#8599;</span></button>` : ""}</div>`}</td>
+        <td>${statusInfo.annulled ? '<span class="subtle">Sin acciones</span>' : statusInfo.derived ? `<div class="operation-row-actions"><span class="subtle">Registro comercial</span><button type="button" class="operation-action-button operation-action-view" data-view-derived-operation="${escapeHtml(operation.id)}" title="Ver carga original" aria-label="Ver carga original de la operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#128065;</span></button><button type="button" class="operation-action-button operation-action-reactivate" data-reactivate-operation="${escapeHtml(operation.id)}" title="Reactivar operacion" aria-label="Reactivar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8634;</span></button></div>` : `<div class="operation-row-actions"><button type="button" class="operation-action-button operation-action-open" data-open-sale="${escapeHtml(operation.id)}" title="Continuar operacion" aria-label="Continuar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8594;</span></button>${statusInfo.pending ? `<button type="button" class="operation-action-button operation-action-derive" data-derive-operation="${escapeHtml(operation.id)}" title="Derivar a movimiento externo" aria-label="Derivar operacion ${escapeHtml(operation.id)} a movimiento externo"><span aria-hidden="true">&#8599;</span></button>` : ""}</div>`}</td>
       </tr>
     `;})
     .join("");
@@ -9047,35 +10681,57 @@ function renderCategories() {
 
 function renderWeightCalculator() {
   const gross = state.weightTickets.reduce((sum, ticket) => sum + Number(ticket.kg || 0), 0);
+  const ticketHeads = state.weightTickets.reduce((sum, ticket) => sum + Number(ticket.heads || 0), 0);
+  const ticketsWithHeads = state.weightTickets.filter((ticket) => Number(ticket.heads || 0) > 0).length;
+  const allTicketsHaveHeads = state.weightTickets.length > 0 && ticketsWithHeads === state.weightTickets.length;
   const shrink = parseMoneyInput($("#calc-weight-shrink").value);
-  const heads = parseMoneyInput($("#calc-weight-heads").value);
+  const headsInput = $("#calc-weight-heads");
+  if (allTicketsHaveHeads) {
+    headsInput.value = plainNumberValue(ticketHeads);
+    headsInput.dataset.automatic = "true";
+  } else if (headsInput.dataset.automatic === "true") {
+    headsInput.value = "";
+    delete headsInput.dataset.automatic;
+  }
+  headsInput.readOnly = allTicketsHaveHeads;
+  const heads = allTicketsHaveHeads ? ticketHeads : parseMoneyInput(headsInput.value);
   const adjust = parseMoneyInput($("#calc-weight-adjust").value);
   const net = Math.max(gross * (1 - shrink / 100) + adjust, 0);
   const average = heads ? net / heads : 0;
+  $("#calc-weight-heads-hint").textContent = allTicketsHaveHeads
+    ? `Total automático: ${ticketsWithHeads} ticket/s con animales informados.`
+    : ticketsWithHeads
+      ? `Falta informar animales en ${state.weightTickets.length - ticketsWithHeads} ticket/s. Complete todos o ingrese el total manual.`
+      : "Puede cargar un total manual o informar los animales en cada ticket.";
   $("#calc-ticket-body").innerHTML = state.weightTickets.length
     ? state.weightTickets.map((ticket, index) => `
       <tr>
         <td>${index + 1}</td>
         <td>${plainNumberValue(ticket.kg)} kgs</td>
+        <td>${ticket.heads ? plainNumberValue(ticket.heads) : "-"}</td>
         <td>${escapeHtml(ticket.note || "-")}</td>
         <td><button type="button" class="small-button danger-button" data-calc-ticket-remove="${ticket.id}">Quitar</button></td>
       </tr>
     `).join("")
-    : `<tr><td colspan="4">Sin tickets cargados.</td></tr>`;
+    : `<tr><td colspan="5">Sin tickets cargados.</td></tr>`;
   $("#calc-weight-gross-total").textContent = `${plainNumberValue(gross)} kgs`;
+  $("#calc-weight-heads-total").textContent = heads ? plainNumberValue(heads) : "0";
   $("#calc-weight-net").textContent = `${plainNumberValue(net)} kgs`;
   $("#calc-weight-average").textContent = `${plainNumberValue(average)} kgs/cab`;
 }
 
 function addWeightTicket() {
   const kg = parseMoneyInput($("#calc-ticket-kg").value);
+  const heads = Math.max(Math.trunc(parseMoneyInput($("#calc-ticket-heads").value)), 0);
   if (!kg) return;
   state.weightTickets.push({
     id: `T-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     kg,
+    heads,
     note: $("#calc-ticket-note").value
   });
   $("#calc-ticket-kg").value = "";
+  $("#calc-ticket-heads").value = "";
   $("#calc-ticket-note").value = "";
   renderWeightCalculator();
 }
@@ -9215,9 +10871,9 @@ function renderSaleLines(lines) {
           <td>${escapeHtml(line.kgNetoVend || 0)}</td>
           <td>${currency.format(Number(line.precioVend || 0))}</td>
           <td>${currency.format(Number(line.importeVend || 0))}</td>
-          <td class="row-actions">
+          <td class="row-actions">${state.operationReadOnly ? '<span class="subtle">Solo lectura</span>' : `
             <button type="button" class="small-button" data-edit-sale-line="${escapeHtml(line.id)}">Editar</button>
-            <button type="button" class="small-button danger-button" data-delete-sale-line="${escapeHtml(line.id)}">Quitar</button>
+            <button type="button" class="small-button danger-button" data-delete-sale-line="${escapeHtml(line.id)}">Quitar</button>`}
           </td>
         </tr>
       `).join("") + (showKgTotal ? `<tr class="report-total"><td colspan="2">Total kilos</td><td>${kgValue(totalKgBruto)}</td><td colspan="3"></td></tr>` : "")
@@ -9344,7 +11000,7 @@ function renderPartialBilling() {
         <td>${moneyValue(line.importeNeto)}</td>
         <td>${moneyValue(line.iva)}</td>
         <td>${escapeHtml(line.observaciones || "-")}</td>
-        <td><button type="button" class="small-button danger-button" data-partial-delete="${escapeHtml(line.id)}">Eliminar</button></td>
+        <td>${state.operationReadOnly ? '<span class="subtle">Solo lectura</span>' : `<div class="row-actions"><button type="button" class="small-button" data-partial-edit="${escapeHtml(line.id)}">Modificar</button><button type="button" class="small-button danger-button" data-partial-delete="${escapeHtml(line.id)}">Eliminar</button></div>`}</td>
       </tr>
     `).join("")
     : `<tr><td colspan="10">Sin facturacion parcial cargada.</td></tr>`;
@@ -9452,12 +11108,24 @@ function optionalInputNumber(selector, fallback) {
   return String(value || "").trim() ? parseMoneyInput(value) : fallback;
 }
 
+function automaticSaleNetKilos(gross, waste) {
+  return commercialRound(Number(gross || 0) * (1 - Number(waste || 0) / 100));
+}
+
+function savedSaleNetKilosInput(net, manual, gross, waste) {
+  if (net == null || net === "") return "";
+  // Older lines only store the result. Preserve values that differ from the automatic calculation.
+  const isManual = manual ?? (Number(net) !== automaticSaleNetKilos(gross, waste));
+  return isManual ? net : "";
+}
+
 function calculateSalePreview() {
   syncFaenaSaleInputs();
   const heads = Number($("#sale-heads").value || 0);
   const grossKg = Number($("#sale-kg-bruto").value || 0);
   const vendWaste = Number($("#sale-desbaste-vend").value || 0);
-  const netVend = optionalInputNumber("#sale-kg-neto-vend", commercialRound(grossKg * (1 - vendWaste / 100)));
+  const automaticNetVend = automaticSaleNetKilos(grossKg, vendWaste);
+  const netVend = optionalInputNumber("#sale-kg-neto-vend", automaticNetVend);
   const usedKgVend = optionalInputNumber("#sale-kg-calc-vend", $("#sale-use-real-kg-vend").checked ? grossKg * (1 - vendWaste / 100) : netVend);
   const averageVend = optionalInputNumber("#sale-prom-used-vend", heads ? usedKgVend / heads : 0);
   const vendBasePrice = parseMoneyInput($("#sale-precio-vend").value);
@@ -9465,19 +11133,22 @@ function calculateSalePreview() {
   const vendAmount = optionalInputNumber("#sale-amount-manual-vend", $("#sale-tipo-precio-vend").value === "CAB" ? heads * vendFinalPrice : usedKgVend * vendFinalPrice);
   const buyerDifferent = $("#sale-buyer-different").checked;
   const compWaste = buyerDifferent ? Number($("#sale-desbaste-comp").value || 0) : vendWaste;
-  const compKg = buyerDifferent ? optionalInputNumber("#sale-kg-comp", commercialRound(grossKg * (1 - compWaste / 100))) : netVend;
+  const automaticNetComp = automaticSaleNetKilos(grossKg, compWaste);
+  const compKg = buyerDifferent ? optionalInputNumber("#sale-kg-comp", automaticNetComp) : netVend;
   const usedKgComp = buyerDifferent ? optionalInputNumber("#sale-kg-calc-comp", $("#sale-use-real-kg-comp").checked ? grossKg * (1 - compWaste / 100) : compKg) : usedKgVend;
   const averageComp = buyerDifferent ? optionalInputNumber("#sale-prom-used-comp", heads ? usedKgComp / heads : 0) : averageVend;
   const compType = buyerDifferent ? $("#sale-tipo-precio-comp").value : $("#sale-tipo-precio-vend").value;
   const compBasePrice = buyerDifferent ? parseMoneyInput($("#sale-precio-comp").value) : vendBasePrice;
   const compFinalPrice = buyerDifferent ? optionalInputNumber("#sale-final-price-manual-comp", Math.max(compBasePrice + (compType === "CAB" ? 0 : tabDelta($("#sale-tab-comp").value, averageComp)), 0)) : vendFinalPrice;
   const compAmount = buyerDifferent ? optionalInputNumber("#sale-amount-manual-comp", compType === "CAB" ? heads * compFinalPrice : usedKgComp * compFinalPrice) : vendAmount;
-  return { averageVend, averageComp, vendFinalPrice, compFinalPrice, vendAmount, compAmount };
+  return { automaticNetVend, automaticNetComp, averageVend, averageComp, vendFinalPrice, compFinalPrice, vendAmount, compAmount };
 }
 
 function renderSalePreview() {
   syncSaleMode();
   const calc = calculateSalePreview();
+  $("#sale-kg-neto-vend").placeholder = calc.automaticNetVend ? `${plainNumberValue(calc.automaticNetVend)} kg (auto.)` : "Automatico";
+  $("#sale-kg-comp").placeholder = calc.automaticNetComp ? `${plainNumberValue(calc.automaticNetComp)} kg (auto.)` : "Automatico";
   $("#sale-prom-vend").value = `${calc.averageVend.toFixed(2).replace(".", ",")} kgs/cab`;
   $("#sale-prom-comp").value = `${calc.averageComp.toFixed(2).replace(".", ",")} kgs/cab`;
   $("#sale-precio-final-vend").value = moneyValue(calc.vendFinalPrice);
@@ -10151,6 +11822,11 @@ function isFrigorificoIvaOperation(operation = state.currentOperation) {
   return String(draft.calculoFrigorificoComp || liquidation.calculoFrigorificoComp || "").toUpperCase() === "SI";
 }
 
+function sellerIvaIncludedTitle(operation, otherTitle) {
+  const destination = normalizeSearch(operation?.destino || operation?.draftData?.destino || "");
+  return destination.includes("invernada") ? "Calculo vendedor con IVA incluido" : otherTitle;
+}
+
 function isAnticipatedOperation(operation = state.currentOperation) {
   const type = String((operation && operation.tipo) || "").toUpperCase();
   const draft = operation && operation.draftData ? operation.draftData : {};
@@ -10222,6 +11898,7 @@ function renderSpecialOperationPanels() {
   const isFrigo = isFrigorificoIvaOperation(operation);
   frigoBox.hidden = !isFrigo;
   if (isFrigo) {
+    $("#seller-iva-included-title").textContent = sellerIvaIncludedTitle(operation, "Calculo vendedor por venta a frigorifico con IVA incluido");
     const calc = getFrigorificoCalc(operation);
     if (document.activeElement !== $("#frigo-neto-final")) setMoneyInput("#frigo-neto-final", calc.netoFinal);
     if (document.activeElement !== $("#frigo-bruto-sin-iva")) setMoneyInput("#frigo-bruto-sin-iva", calc.brutoSinIva);
@@ -10386,8 +12063,25 @@ function showOperationHistory() {
 
 function setOperationModeExisting(operation) {
   $("#operation-form-title").textContent = `Operacion ${operation.id}`;
-  $("#operation-form-subtitle").textContent = "Operacion cargada o pendiente. Puede revisar datos y continuar venta, liquidacion o reporte.";
+  $("#operation-form-subtitle").textContent = state.operationReadOnly
+    ? "Carga original conservada como registro comercial. Consulta habilitada sin posibilidad de modificar."
+    : "Operacion cargada o pendiente. Puede revisar datos y continuar venta, liquidacion o reporte.";
   $("#operation-new").hidden = false;
+}
+
+function isDerivedOperation(operation) {
+  return String(operation?.estado || "").trim().toUpperCase() === "DERIVADA_EXTERNO";
+}
+
+function applyOperationReadOnlyMode(readOnly) {
+  state.operationReadOnly = Boolean(readOnly);
+  $("#operation-layout").classList.toggle("operation-readonly", state.operationReadOnly);
+  $("#operation-readonly-banner").hidden = !state.operationReadOnly;
+  const controls = $all("#operation-form input, #operation-form select, #operation-form textarea, #operation-form button, #sale-panel input, #sale-panel select, #sale-panel textarea, #sale-panel button, #liquidation-form input, #liquidation-form select, #liquidation-form textarea, #liquidation-form button");
+  controls.forEach((control) => {
+    if (control.id === "operation-new" || control.matches("[data-operation-step]")) return;
+    control.disabled = state.operationReadOnly;
+  });
 }
 
 function setOperationStep(step) {
@@ -10431,10 +12125,12 @@ async function refreshOperationForReport() {
 
 async function openSale(operationId, step = "sale") {
   showOperationWorkspace();
+  resetPartialBillingEditor();
   const response = await fetchJson(`/api/operaciones/${encodeURIComponent(operationId)}`);
   const operation = response.item;
   state.currentOperation = operation;
   state.selectedOperationId = operationId;
+  applyOperationReadOnlyMode(isDerivedOperation(operation));
   await fillOperationForm(operation);
   setOperationModeExisting(operation);
   $("#sale-operation-label").textContent = `${operation.id} - ${operation.vendedor || ""} / ${operation.comprador || operation.consignataria || ""}`;
@@ -10446,9 +12142,10 @@ async function openSale(operationId, step = "sale") {
   renderCategoryAdmin();
   fillLiquidationForm(operation.liquidacion || {});
   renderReport();
-  setOperationStep(step);
+  setOperationStep(state.operationReadOnly ? "sale" : step);
   syncSaleMode();
   renderSalePreview();
+  applyOperationReadOnlyMode(state.operationReadOnly);
   setSaleMessage("");
   setLiquidationMessage("");
 }
@@ -10511,7 +12208,9 @@ function resetOperationForm() {
   $("#operation-id").value = "";
   state.selectedOperationId = "";
   state.currentOperation = null;
+  applyOperationReadOnlyMode(false);
   state.editingSaleLineId = "";
+  resetPartialBillingEditor();
   $("#sale-panel").hidden = true;
   $("#liquidation-panel").hidden = true;
   $("#report-panel").hidden = true;
@@ -10607,6 +12306,10 @@ function syncOperationType() {
 
 async function saveOperation(event) {
   event.preventDefault();
+  if (state.operationReadOnly) {
+    setOperationMessage("Esta operacion derivada se conserva como registro comercial y no se puede modificar.", "error");
+    return;
+  }
   setOperationMessage("Guardando borrador...");
   const originManual = $("#operation-renspa-origin-manual").value.trim();
   const destinationManual = $("#operation-renspa-destination-manual").value.trim();
@@ -10679,7 +12382,7 @@ function fillSaleLineForm(line) {
   $("#sale-heads").value = line.cabezas || "";
   $("#sale-kg-bruto").value = line.kgBruto || "";
   $("#sale-desbaste-vend").value = line.desbasteVend || "0";
-  $("#sale-kg-neto-vend").value = line.kgNetoVend || "";
+  $("#sale-kg-neto-vend").value = savedSaleNetKilosInput(line.kgNetoVend, line.kgNetoVendManual, line.kgBruto, line.desbasteVend);
   $("#sale-tipo-precio-vend").value = line.tipoPrecioVend || "KG";
   $("#sale-precio-vend").value = line.precioVend || "";
   $("#sale-tab-vend").value = line.tabVend || "";
@@ -10692,7 +12395,9 @@ function fillSaleLineForm(line) {
   $("#sale-buyer-different").checked = Boolean(line.compradorDiferente);
   $("#sale-buyer-different-faena").checked = Boolean(line.compradorDiferente);
   $("#sale-desbaste-comp").value = line.desbasteComp || "0";
-  $("#sale-kg-comp").value = line.kgComp || "";
+  $("#sale-kg-comp").value = line.compradorDiferente
+    ? savedSaleNetKilosInput(line.kgComp, line.kgCompManual, line.kgBruto, line.desbasteComp)
+    : "";
   $("#sale-tipo-precio-comp").value = line.tipoPrecioComp || "KG";
   $("#sale-precio-comp").value = line.precioComp || "";
   $("#sale-tab-comp").value = line.tabComp || "";
@@ -10713,6 +12418,7 @@ function fillSaleLineForm(line) {
 
 async function deleteSaleLine(lineId) {
   if (!state.selectedOperationId || !lineId) return;
+  if (state.operationReadOnly) return;
   const confirmed = window.confirm("Se quitará sólo esta línea de venta. La operación queda cargada. ¿Continuar?");
   if (!confirmed) return;
   setSaleMessage("Quitando linea...");
@@ -10734,11 +12440,16 @@ async function deleteSaleLine(lineId) {
 
 async function savePartialBilling() {
   if (!state.selectedOperationId) return;
+  if (state.operationReadOnly) return;
   $("#partial-message").textContent = "Guardando parcial...";
   $("#partial-message").className = "form-message";
   try {
-    await fetchJson(`/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial`, {
-      method: "POST",
+    const editingId = state.editingPartialBillingId;
+    const path = editingId
+      ? `/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial/${encodeURIComponent(editingId)}`
+      : `/api/operaciones/${encodeURIComponent(state.selectedOperationId)}/facturacion-parcial`;
+    await fetchJson(path, {
+      method: editingId ? "PUT" : "POST",
       body: JSON.stringify({
         fecha: $("#partial-date").value,
         vencimiento: $("#partial-due").value,
@@ -10752,15 +12463,11 @@ async function savePartialBilling() {
         observaciones: $("#partial-notes").value
       })
     });
+    resetPartialBillingEditor();
     await openSale(state.selectedOperationId, "sale");
-    $("#partial-receipt").value = "";
-    $("#partial-due-plan").value = "";
-    $("#partial-heads").value = "";
-    $("#partial-gross").value = "";
-    $("#partial-net").value = "";
-    $("#partial-iva").value = "";
-    $("#partial-notes").value = "";
-    $("#partial-message").textContent = "Parcial agregado. Si tiene impacto seleccionado, ya queda disponible en cuenta corriente.";
+    $("#partial-message").textContent = editingId
+      ? "Liquidacion parcial actualizada. La cuenta corriente conserva la misma linea con los nuevos datos."
+      : "Parcial agregado. Si tiene impacto seleccionado, ya queda disponible en cuenta corriente.";
     $("#partial-message").className = "form-message ok";
   } catch (error) {
     $("#partial-message").textContent = error.message;
@@ -10768,8 +12475,48 @@ async function savePartialBilling() {
   }
 }
 
+function editPartialBilling(lineId) {
+  if (!lineId || state.operationReadOnly) return;
+  const line = operationPartialBillingLines().find((item) => String(item.id) === String(lineId));
+  if (!line) {
+    $("#partial-message").textContent = "No se encontro la liquidacion parcial para modificar.";
+    $("#partial-message").className = "form-message error";
+    return;
+  }
+  state.editingPartialBillingId = String(line.id);
+  $("#partial-date").value = formatDateForInput(line.fecha);
+  $("#partial-due").value = formatDateForInput(line.vencimiento || line.fecha);
+  $("#partial-due-plan").value = line.planVencimientos || "";
+  $("#partial-receipt").value = line.comprobante || "";
+  $("#partial-party").value = line.parteCuenta || "AMBAS";
+  $("#partial-heads").value = line.cantidad || "";
+  setMoneyInput("#partial-gross", line.importeBruto || 0);
+  setMoneyInput("#partial-net", line.importeNeto || 0);
+  setMoneyInput("#partial-iva", line.iva || 0);
+  $("#partial-notes").value = line.observaciones || "";
+  $("#partial-save").textContent = "Guardar cambios";
+  $("#partial-cancel-edit").hidden = false;
+  $("#partial-message").textContent = "Modificando liquidacion parcial. Corrija solamente los datos necesarios y guarde los cambios.";
+  $("#partial-message").className = "form-message";
+  $("#partial-date").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function resetPartialBillingEditor() {
+  state.editingPartialBillingId = "";
+  $("#partial-receipt").value = "";
+  $("#partial-due-plan").value = "";
+  $("#partial-heads").value = "";
+  $("#partial-gross").value = "";
+  $("#partial-net").value = "";
+  $("#partial-iva").value = "";
+  $("#partial-notes").value = "";
+  $("#partial-save").textContent = "Agregar parcial";
+  $("#partial-cancel-edit").hidden = true;
+}
+
 async function deletePartialBilling(lineId) {
   if (!state.selectedOperationId || !lineId) return;
+  if (state.operationReadOnly) return;
   const confirmed = window.confirm("Se quitará este parcial y su movimiento de cuenta corriente si tenía impacto. ¿Continuar?");
   if (!confirmed) return;
   try {
@@ -10787,6 +12534,10 @@ async function deletePartialBilling(lineId) {
 
 async function saveSaleLine(event) {
   event.preventDefault();
+  if (state.operationReadOnly) {
+    setSaleMessage("La carga original es de solo lectura.", "error");
+    return;
+  }
   if (!state.selectedOperationId) {
     setSaleMessage("Primero hay que abrir una operacion.", "error");
     return;
@@ -10850,6 +12601,10 @@ async function saveSaleLine(event) {
 
 async function saveLiquidation(event) {
   event.preventDefault();
+  if (state.operationReadOnly) {
+    setLiquidationMessage("La liquidacion de esta operacion se gestiona como movimiento externo.", "error");
+    return;
+  }
   if (!state.selectedOperationId) {
     setLiquidationMessage("Primero hay que abrir una operacion.", "error");
     return;
@@ -11250,7 +13005,7 @@ function renderReport() {
   ` : "";
   const frigoReport = frigoCalc ? `
     <div class="report-section">
-      <h3>Calculo vendedor por frigorifico con IVA incluido</h3>
+      <h3>${sellerIvaIncludedTitle(operation, "Calculo vendedor por frigorifico con IVA incluido")}</h3>
       <table class="report-table">
         <tbody>
           <tr><th>Imp. neto final con IVA</th><td>${moneyValue(frigoCalc.netoFinal)}</td><th>Imp. bruto OP sin IVA</th><td>${moneyValue(frigoCalc.brutoSinIva)}</td></tr>
@@ -11640,6 +13395,38 @@ async function init() {
   $("#download-backup").addEventListener("click", downloadBackup);
   $("#dashboard-period-run").addEventListener("click", renderPeriodStats);
   $("#operation-search-run").addEventListener("click", renderOperationSearch);
+  $("#buyer-summary-load").addEventListener("click", loadBuyerSummaryOperations);
+  $("#buyer-summary-print").addEventListener("click", printBuyerSummary);
+  $("#buyer-summary-mode").addEventListener("change", renderBuyerSummary);
+  buyerSummaryFilterIds.forEach((id) => {
+    $(`#buyer-summary-${id}`).addEventListener(id === "side" ? "change" : "input", () => {
+      state.buyerSummaryRows = [];
+      $("#buyer-summary-message").textContent = "";
+      renderBuyerSummary();
+    });
+  });
+  $("#buyer-summary-body").addEventListener("change", (event) => {
+    const select = event.target.closest("[data-buyer-summary-select]");
+    if (select) {
+      const row = state.buyerSummaryRows.find((item) => String(item.operation.id) === String(select.dataset.buyerSummarySelect));
+      if (row) row.selected = select.checked;
+      renderBuyerSummary();
+      return;
+    }
+    const troop = event.target.closest("[data-buyer-summary-troop]");
+    if (troop) {
+      const row = state.buyerSummaryRows.find((item) => String(item.operation.id) === String(troop.dataset.buyerSummaryTroop));
+      if (row) row.troop = troop.value.trim() || "Sin identificar";
+      renderBuyerSummary();
+    }
+  });
+  $("#buyer-summary-body").addEventListener("input", (event) => {
+    const troop = event.target.closest("[data-buyer-summary-troop]");
+    if (!troop) return;
+    const row = state.buyerSummaryRows.find((item) => String(item.operation.id) === String(troop.dataset.buyerSummaryTroop));
+    if (row) row.troop = troop.value.trim() || "Sin identificar";
+    renderBuyerSummaryGroups();
+  });
   $("#real-commission-run").addEventListener("click", renderRealCommissionSummary);
   ["#real-commission-from", "#real-commission-to", "#real-commission-client", "#real-commission-status", "#real-commission-kind"].forEach((selector) => {
     $(selector).addEventListener("input", renderRealCommissionSummary);
@@ -11649,11 +13436,13 @@ async function init() {
     $(selector).addEventListener("input", renderWeightCalculator);
   });
   $("#calc-ticket-add").addEventListener("click", addWeightTicket);
-  $("#calc-ticket-kg").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      addWeightTicket();
-    }
+  ["#calc-ticket-kg", "#calc-ticket-heads", "#calc-ticket-note"].forEach((selector) => {
+    $(selector).addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addWeightTicket();
+      }
+    });
   });
   $("#calc-ticket-clear").addEventListener("click", () => {
     state.weightTickets = [];
@@ -11728,15 +13517,43 @@ async function init() {
   $("#cc-origin-type-filter")?.addEventListener("input", renderCuentaCorriente);
   $("#cc-due-date-from").addEventListener("change", renderCuentaCorriente);
   $("#cc-due-date-to").addEventListener("change", renderCuentaCorriente);
+  $("#cc-due-period-status").addEventListener("change", renderCuentaCorriente);
+  $("#cc-due-cash-only").addEventListener("change", (event) => {
+    $("#cc-concept-filter").value = event.currentTarget.checked ? "EFECTIVO" : "TODOS";
+    renderCuentaCorriente();
+  });
   $("#cc-commission-invoice-save")?.addEventListener("click", generateClientCommissionInvoice);
+  $("#cc-cheque-replacement-form").addEventListener("submit", saveCurrentAccountChequeReplacement);
+  $("#cc-cheque-replacement-form").addEventListener("change", renderCurrentAccountChequeReplacementTotal);
+  $("#cc-cheque-replacement-form").elements.importe.addEventListener("input", renderCurrentAccountChequeReplacementTotal);
+  $("#cc-cheque-replacement-close").addEventListener("click", () => $("#cc-cheque-replacement").close());
+  $("#cc-commission-credit-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-commission-credit-invoice]");
+    if (button) openCommissionCreditNote(button.dataset.commissionCreditInvoice);
+  });
+  $("#cc-commission-credit-form").addEventListener("submit", saveCommissionCreditNote);
+  $("#cc-commission-credit-cancel").addEventListener("click", () => {
+    $("#cc-commission-credit-form").hidden = true;
+    $("#cc-commission-credit-message").textContent = "";
+  });
   $("#cc-commission-invoice-body")?.addEventListener("change", (event) => {
     if (event.target.closest("[data-cc-commission-invoice-row]")) refreshClientCommissionInvoiceSummary();
   });
   $all("[data-cc-tab]").forEach((button) => {
     button.addEventListener("click", () => setCurrentAccountTab(button.dataset.ccTab));
   });
+  $("#cc-refresh-account").addEventListener("click", refreshCurrentAccountView);
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
-  $("#cc-print-due-report").addEventListener("click", printCurrentAccountDueReport);
+  $("#cc-download-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "ESTADO"));
+  $("#cc-download-due-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "VENCIMIENTOS"));
+  $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
+  $("#cc-operation-list").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cc-payment-receipt]");
+    if (!button) return;
+    const payment = (state.cuenta?.pagos || []).find((item) => String(item.id) === button.dataset.ccPaymentReceipt);
+    if (payment) printCurrentAccountReceipt(payment, false, button.hasAttribute("data-cc-receipt-original"));
+  });
+  $("#cc-print-due-report").addEventListener("click", () => printCurrentAccountDueReport({ fromDuePanel: true }));
   $("#cc-export-calendar").addEventListener("click", exportCurrentAccountCalendar);
   $("#cc-export-calendar-csv").addEventListener("click", exportCurrentAccountCalendarCsv);
   $("#cc-calendar-range").addEventListener("change", () => {
@@ -11858,6 +13675,22 @@ async function init() {
   });
   $all("[data-fields-tab]").forEach((button) => {
     button.addEventListener("click", () => showFieldsTab(button.dataset.fieldsTab || "contratos"));
+  });
+  ["#field-summary-role", "#field-summary-party", "#field-summary-farm", "#field-summary-month"].forEach((selector) =>
+    $(selector).addEventListener("change", renderFieldSummary));
+  $("#field-summary-print").addEventListener("click", printFieldSummary);
+  $("#field-cretal-farm").addEventListener("change", fieldCretalParties);
+  $("#field-cretal-owner").addEventListener("change", fieldCretalParties);
+  $("#field-cretal-form").addEventListener("submit", (event) => saveFieldCretalForm(event));
+  $("#field-cretal-payment-form").addEventListener("submit", (event) => saveFieldCretalForm(event, true));
+  $("#field-cretal-payment-cancel").addEventListener("click", closeFieldCretalPayment);
+  $("#field-cretal-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cretal-bill]");
+    if (button) openFieldCretalPayment(button);
+  });
+  $("#field-lease-cretal-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cretal-bill]");
+    if (button) openFieldCretalPayment(button);
   });
   $all("[data-fields-tab-go]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -12106,7 +13939,7 @@ async function init() {
     const calcButton = event.target.closest("[data-field-due-calc]");
     if (openButton) {
       const item = (state.fieldLeases || []).find((row) => String(row.id) === String(openButton.dataset.fieldDueOpen));
-      if (item) fillFieldLeaseForm(item);
+      if (item) fillFieldLeaseForm(item, fieldDueAgendaRows().find((row) => row.lease?.id === item.id));
     }
     if (calcButton) {
       openFieldDueCalculation(
@@ -12155,7 +13988,7 @@ async function init() {
     if ($("#cc-payment-type").value === "FONDO") renderFundSourceOptions();
     renderCompensationBalancePreview();
   });
-  $("#cc-comp-origin").addEventListener("change", renderCompensationBalancePreview);
+  $("#cc-comp-origin").addEventListener("change", refreshPrimaryImputationSummary);
   $("#cc-fund-source").addEventListener("change", syncSelectedFundSource);
   $("#cc-payment-type").addEventListener("change", () => {
     $("#cc-counterparty-type").value = $("#cc-payment-type").value === "PAGO" ? "COBRO" : "PAGO";
@@ -12178,7 +14011,22 @@ async function init() {
     renderCurrentAccountInstruments();
   });
   $("#cc-imputation-body").addEventListener("change", (event) => {
-    if (event.target.matches("[data-cc-impute], [data-cc-impute-group]")) refreshPrimaryImputationSummary();
+    if (event.target.matches("[data-cc-impute], [data-cc-impute-group]")) {
+      refreshPrimaryImputationSummary();
+      return;
+    }
+    if (event.target.matches("[data-cc-apply-amount]")) {
+      const checkbox = event.target.closest("tr")?.querySelector("[data-cc-impute], [data-cc-impute-group]");
+      const available = Number(checkbox?.dataset.ccPending || 0);
+      event.target.value = moneyValue(Math.min(Math.max(parseMoneyInput(event.target.value), 0), available));
+      refreshPrimaryImputationSummary();
+    }
+  });
+  $("#cc-imputation-body").addEventListener("input", (event) => {
+    if (!event.target.matches("[data-cc-apply-amount]")) return;
+    const checkbox = event.target.closest("tr")?.querySelector("[data-cc-impute], [data-cc-impute-group]");
+    if (checkbox && !checkbox.checked) checkbox.checked = true;
+    refreshPrimaryImputationSummary();
   });
   $("#cc-discount-only").addEventListener("change", refreshPrimaryImputationSummary);
   $("#cc-counterparty-body").addEventListener("change", (event) => {
@@ -12214,10 +14062,15 @@ async function init() {
       openDocumentsForMovement(JSON.parse(decodeURIComponent(listDocumentButton.dataset.documentList)));
       return;
     }
+    const replacementButton = event.target.closest("[data-cc-replace-cheques]");
+    if (replacementButton) {
+      openCurrentAccountChequeReplacement(replacementButton.dataset.ccReplaceCheques);
+      return;
+    }
     const receiptButton = event.target.closest("[data-cc-payment-receipt]");
     if (receiptButton) {
       const payment = (state.cuenta.pagos || []).find((item) => item.id === receiptButton.dataset.ccPaymentReceipt);
-      if (payment) printCurrentAccountReceipt(payment);
+      if (payment) printCurrentAccountReceipt(payment, false, receiptButton.hasAttribute("data-cc-receipt-original"));
       return;
     }
     const printPaymentButton = event.target.closest("[data-cc-payment-print]");
@@ -12312,12 +14165,22 @@ async function init() {
     if (deleteButton) deleteSaleLine(deleteButton.dataset.deleteSaleLine);
   });
   $("#partial-save").addEventListener("click", savePartialBilling);
+  $("#partial-cancel-edit").addEventListener("click", () => {
+    resetPartialBillingEditor();
+    $("#partial-message").textContent = "Edicion cancelada.";
+    $("#partial-message").className = "form-message";
+  });
   $("#partial-date").addEventListener("change", () => {
     if (!$("#partial-due").value) $("#partial-due").value = $("#partial-date").value;
   });
   $("#partial-body").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-partial-delete]");
-    if (button) deletePartialBilling(button.dataset.partialDelete);
+    const editButton = event.target.closest("[data-partial-edit]");
+    if (editButton) {
+      editPartialBilling(editButton.dataset.partialEdit);
+      return;
+    }
+    const deleteButton = event.target.closest("[data-partial-delete]");
+    if (deleteButton) deletePartialBilling(deleteButton.dataset.partialDelete);
   });
   $("#liquidation-form").addEventListener("submit", saveLiquidation);
   $("#liq-efectivo-prod").addEventListener("input", () => { state.liquidationCashProdTouched = true; });
@@ -12463,6 +14326,11 @@ async function init() {
     editClient(button.dataset.editClient);
   });
   $("#operaciones-body").addEventListener("click", (event) => {
+    const viewButton = event.target.closest("[data-view-derived-operation]");
+    if (viewButton) {
+      openSale(viewButton.dataset.viewDerivedOperation, "sale");
+      return;
+    }
     const reactivateButton = event.target.closest("[data-reactivate-operation]");
     if (reactivateButton) {
       reactivateDerivedOperation(reactivateButton.dataset.reactivateOperation);
@@ -12478,6 +14346,12 @@ async function init() {
     openSale(button.dataset.openSale);
   });
   $("#operation-search-body").addEventListener("click", (event) => {
+    const viewButton = event.target.closest("[data-view-derived-operation]");
+    if (viewButton) {
+      setView("operaciones");
+      openSale(viewButton.dataset.viewDerivedOperation, "sale");
+      return;
+    }
     const reactivateButton = event.target.closest("[data-reactivate-operation]");
     if (reactivateButton) {
       reactivateDerivedOperation(reactivateButton.dataset.reactivateOperation);
@@ -12589,6 +14463,8 @@ async function init() {
   $("#dashboard-period-to").value = today;
   $("#operation-search-from").value = today.slice(0, 8) + "01";
   $("#operation-search-to").value = today;
+  $("#buyer-summary-from").value = today.slice(0, 8) + "01";
+  $("#buyer-summary-to").value = today;
   $("#cash-rec-report-from").value = today.slice(0, 8) + "01";
   $("#cash-rec-report-to").value = today;
   $("#cc-calendar-from").value = dateToInputValue(new Date());
