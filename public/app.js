@@ -6749,7 +6749,7 @@ function renderAssociatedAccountBalances({ viewMode, words, exactClient, associa
       addBalance({ client, account, origin, amount: signedPendingAmount(movement) });
     });
   (state.cuenta?.pagos || [])
-    .filter((payment) => !payment.anulado && Number(payment.saldoFavor || 0) > 0.01)
+    .filter((payment) => !payment.anulado && Number(payment.saldoFavorDisponible ?? payment.saldoFavor ?? 0) > 0.01)
     .filter((payment) => payment.cuentaAsociada || payment.tipoOrigen)
     .filter((payment) => matchesCurrentAccountClientSearch(payment, words, exactClient))
     .filter((payment) => !associatedAccountFilter || normalizeSearch(payment.cuentaAsociada || "").includes(associatedAccountFilter))
@@ -6762,7 +6762,7 @@ function renderAssociatedAccountBalances({ viewMode, words, exactClient, associa
         client: payment.cliente || "Sin cliente",
         account: payment.cuentaAsociada || "Sin cuenta informada",
         origin: payment.tipoOrigen || "Sin origen informado",
-        amount: sign * Math.abs(Number(payment.saldoFavor || 0))
+        amount: sign * Math.abs(Number(payment.saldoFavorDisponible ?? payment.saldoFavor ?? 0))
       });
     });
   const rows = [...groups.values()]
@@ -6782,6 +6782,33 @@ function renderAssociatedAccountBalances({ viewMode, words, exactClient, associa
     <td>${escapeHtml(row.origin)}</td>
     <td class="${row.balance > 0 ? "positive" : "negative"}">${row.balance > 0 ? "A recuperar / cobrar" : "Disponible / a pagar"}</td>
     <td class="amount ${row.balance > 0 ? "positive" : "negative"}">${moneyValue(Math.abs(row.balance))}</td>
+  </tr>`).join("");
+}
+
+function currentAccountOverpaymentRows(payments, { viewMode, words, exactClient, associatedAccountFilter, originTypeFilter }) {
+  if (viewMode !== "CLIENTE" || !words.length) return [];
+  return payments.filter((payment) => !payment.anulado && payment.tipo === "COBRO" && Number(payment.saldoFavor) > 0
+    && matchesCurrentAccountClientSearch(payment, words, exactClient)
+    && (!associatedAccountFilter || normalizeSearch(payment.cuentaAsociada).includes(associatedAccountFilter))
+    && (!originTypeFilter || normalizeSearch(payment.tipoOrigen).includes(originTypeFilter)));
+}
+
+function currentAccountAdvanceAvailable(payment) {
+  return Number(payment.saldoFavorDisponible ?? payment.saldoFavor ?? 0);
+}
+
+function renderCurrentAccountOverpayments(filters) {
+  const rows = currentAccountOverpaymentRows(state.cuenta.pagos || [], filters);
+  $("#cc-overpayment-panel").hidden = !rows.length;
+  const cents = rows.reduce((sum, row) => sum + Math.round(currentAccountAdvanceAvailable(row) * 100), 0);
+  $("#cc-overpayment-total").textContent = `Disponible: ${moneyValue(cents / 100)}`;
+  $("#cc-overpayment-body").innerHTML = rows.map((row) => `<tr>
+    <td>${escapeHtml(row.fecha || "-")}</td><td>${escapeHtml(row.cliente || "-")}</td>
+    <td><strong>${escapeHtml(row.id)}</strong></td><td>${escapeHtml(row.cuentaAsociada || "-")}</td>
+    <td class="amount">${moneyValue(row.saldoFavor)}</td>
+    <td class="amount">${moneyValue(currentAccountAdvanceAvailable(row))}</td>
+    <td>${(row.usosSaldoFavor || []).map((item) => `${escapeHtml(item.recibo)}: ${moneyValue(item.importe)}`).join("<br>") || "-"}</td>
+    <td><button type="button" class="small-button" data-cc-overpayment-receipt="${escapeHtml(row.id)}">Ver recibo</button></td>
   </tr>`).join("");
 }
 
@@ -6853,6 +6880,7 @@ function renderCuentaCorriente() {
   $("#cc-consignee-receivable-card").hidden = viewMode !== "CONSIGNATARIA" || conceptFilter === "COMISION";
   $("#cc-consignee-receivable-total").textContent = moneyValue(consigneeBuyerReceivableTotal(movements));
   $("#cc-selected-count").textContent = movements.length;
+  renderCurrentAccountOverpayments({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
   renderAssociatedAccountBalances({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
   renderClientFundsSummary(viewMode === "CLIENTE" ? exactClient : "");
   const commissionRows = commissionSplitSummary(movements, viewMode);
@@ -6918,7 +6946,7 @@ function renderCuentaCorriente() {
           <td>${escapeHtml(movement.cliente || "-")}</td>
           <td>${escapeHtml(viewMode === "CONSIGNATARIA" && isConsigneeBuyerReceivable(movement)
             ? currentAccountConceptText(movement, viewMode) : currentAccountMovementConceptForDisplay(movement, payment))}</td>
-          <td>${currentAccountVoucherCell(movement)}</td>
+          <td>${currentAccountVoucherCell(movement, payment)}</td>
           <td>${currentAccountOperationCell(movement, null, viewMode)}</td>
           <td class="${amountDisplay.className}">${amountDisplay.text}</td>
           <td>${escapeHtml(currentAccountMovementStatusForDisplay(movement, viewMode))}</td>
@@ -7823,7 +7851,40 @@ function renderCurrentAccountCounterpartyImputations() {
     : `<tr><td colspan="5">Sin pendientes para imputar.</td></tr>`;
 }
 
+function selectedCurrentAccountAdvances() {
+  if ($("#cc-apply-advance-panel").hidden) return [];
+  return $all("[data-cc-apply-advance]:checked").map((box) => ({
+    reciboOrigen: box.dataset.ccApplyAdvance,
+    importe: parseMoneyInput(box.closest("tr").querySelector("[data-cc-advance-amount]").value)
+  }));
+}
+
+function refreshCurrentAccountAdvanceSummary() {
+  const total = selectedCurrentAccountAdvances().reduce((sum, row) => sum + Math.round(row.importe * 100), 0) / 100;
+  const received = numberValue("#cc-payment-amount");
+  $("#cc-apply-advance-summary").textContent = total > 0
+    ? `Cobro nuevo: ${moneyValue(received)} | Saldo a favor: ${moneyValue(total)} | Total a imputar: ${moneyValue(received + total)}`
+    : "";
+}
+
+function renderCurrentAccountAdvancesToApply() {
+  const client = normalizeAccountName($("#cc-payment-client").value);
+  const visible = $("#cc-payment-type").value === "COBRO" && Boolean(client);
+  const rows = visible ? (state.cuenta?.pagos || []).filter((row) => row.tipo === "COBRO" && !row.anulado
+    && normalizeAccountName(row.cliente) === client && currentAccountAdvanceAvailable(row) > 0) : [];
+  $("#cc-apply-advance-panel").hidden = !rows.length;
+  $("#cc-apply-advance-body").innerHTML = rows.map((row) => {
+    const available = currentAccountAdvanceAvailable(row);
+    return `<tr><td><input type="checkbox" data-cc-apply-advance="${escapeHtml(row.id)}" aria-label="Aplicar saldo de ${escapeHtml(row.id)}"></td>
+      <td><strong>${escapeHtml(row.id)}</strong> <small>${escapeHtml(row.fecha || "")}</small></td>
+      <td>${moneyValue(available)}</td><td><input data-cc-advance-amount inputmode="decimal" value="${escapeHtml(moneyValue(available))}"
+      aria-label="Importe del saldo a usar" disabled></td></tr>`;
+  }).join("");
+  refreshCurrentAccountAdvanceSummary();
+}
+
 function renderCurrentAccountImputations() {
+  renderCurrentAccountAdvancesToApply();
   const movements = getPaymentPendingMovements();
   const invoiceGroups = commissionInvoicePaymentGroups(movements);
   const groupedIds = commissionInvoiceGroupedMovementIds(invoiceGroups);
@@ -7880,7 +7941,7 @@ function refreshPrimaryImputationSummary() {
     selector: "[data-cc-impute]:checked, [data-cc-impute-group]:checked",
     summarySelector: "#cc-imputation-summary",
     availableText: available ? `${available} pendiente/s disponibles` : "Sin pendientes para imputar",
-    updatePaymentAmount: true
+    updatePaymentAmount: !selectedCurrentAccountAdvances().length
   });
     if ($("#cc-payment-type").value === "COMPENSACION" && selected.length) {
     const remainder = signedTotal - compensationSigned;
@@ -7896,6 +7957,7 @@ function refreshPrimaryImputationSummary() {
     }
   }
   renderCompensationBalancePreview();
+  refreshCurrentAccountAdvanceSummary();
 }
 
 function refreshCounterpartyImputationSummary() {
@@ -8366,6 +8428,9 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
   const pendingOnReceipt = [...pendingByMovement.values()].reduce((sum, amount) => sum + amount, 0);
   const receiptReference = payment.referencia || (instruments.length === 1 ? instruments[0].referencia : "") || "-";
   const balanceCredit = Math.abs(Number(payment.saldoFavor || 0));
+  const advanceApplications = payment.aplicacionesSaldoFavor || [];
+  const appliedAdvance = advanceApplications.reduce((sum, item) => sum + Math.round(Number(item.importe) * 100), 0) / 100;
+  const advanceHistory = payment.usosSaldoFavor || [];
   const compensation = compensationSummary(payment);
   const receiptKind = isFund ? "Fondos disponibles" : payment.tipo === "COMPENSACION" ? "Compensacion" : payment.tipo === "PAGO" ? "Pago" : "Cobro";
   const receiptVersion = showOriginal ? "Original" : payment.rectificacion ? "Rectificado" : "";
@@ -8444,10 +8509,14 @@ function printCurrentAccountReceipt(payment, autoPrint = false, showOriginal = f
     <div><span>${rectified ? "Total de este recibo rectificado" : isFund ? "Fondos recibidos directamente" : payment.tipo === "COMPENSACION" ? "Saldo disponible aplicado" : payment.tipo === "PAGO" && instrumentExpenseTotal ? "Total instrumentos emitidos" : payment.tipo === "PAGO" ? "Importe pagado" : "Importe cobrado"}</span><strong>${moneyValue(instrumentTotal || payment.importe)}</strong></div>
     ${payment.tipo === "PAGO" && instrumentExpenseTotal ? `<div><span>Entrega al cliente</span><strong>${moneyValue(instrumentClientTotal)}</strong></div>` : ""}
     <div><span>${isFund ? "Aplicado en este comprobante" : payment.tipo === "COMPENSACION" ? "Liquidacion aplicada" : "Vencimientos aplicados"}</span><strong>${moneyValue(paidTotal)}</strong></div>
+    ${appliedAdvance ? `<div><span>Saldo a favor aplicado (no es un cobro nuevo)</span><strong>${moneyValue(appliedAdvance)}</strong></div>` : ""}
     <div><span>Descuentos / gastos / comisiones</span><strong>${moneyValue(discountTotal)}</strong></div>
     ${balanceCredit ? `<div><span>${payment.tipo === "PAGO" ? "Adelanto a recuperar" : "Saldo a favor / anticipo"}</span><strong>${moneyValue(balanceCredit)}</strong></div>` : ""}
-    ${rectified ? "" : `<div><span>${isFund ? "Saldo disponible de este origen" : payment.tipo === "COMPENSACION" ? compensation?.label || "Saldo resultante informado" : "Control neto"}</span><strong>${moneyValue(isFund ? compensationRunningBalance(payment) : payment.tipo === "COMPENSACION" ? Math.abs(compensation?.runningBalance ?? compensation?.saldo ?? controlNet) : controlNet)}</strong></div>`}
+    ${rectified || appliedAdvance ? "" : `<div><span>${isFund ? "Saldo disponible de este origen" : payment.tipo === "COMPENSACION" ? compensation?.label || "Saldo resultante informado" : "Control neto"}</span><strong>${moneyValue(isFund ? compensationRunningBalance(payment) : payment.tipo === "COMPENSACION" ? Math.abs(compensation?.runningBalance ?? compensation?.saldo ?? controlNet) : controlNet)}</strong></div>`}
   </div>
+  ${appliedAdvance ? `<p><strong>Recibo de origen del saldo:</strong> ${advanceApplications.map((item) => `${escapeHtml(item.reciboOrigen)} (${moneyValue(item.importe)})`).join(" / ")}</p>` : ""}
+  ${advanceHistory.length ? `<p><strong>Aplicaciones de este saldo:</strong> ${advanceHistory.map((item) => `${escapeHtml(item.recibo)} (${moneyValue(item.importe)})`).join(" / ")}.
+    <strong>Disponible: ${moneyValue(currentAccountAdvanceAvailable(payment))}</strong></p>` : ""}
   ${!showOriginal && payment.tipo === "PAGO" && pendingOnReceipt > 0.01 ? `<p><strong>Saldo pendiente de los vencimientos de este recibo: ${moneyValue(pendingOnReceipt)}</strong></p>` : ""}
   ${payment.tipo === "COMPENSACION" ? `<p><strong>Nota:</strong> Este comprobante deja constancia de que los gastos se pagan con fondos disponibles del cliente; no representa un pago realizado por Gonzalo Espinosa ni plata personal adicional del cliente.</p>` : isFund ? `<p><strong>Nota:</strong> Este importe ya formaba parte del pago ${escapeHtml(payment.sourcePaymentId || "registrado")}. Se controla como dinero depositado directamente al cliente y no duplica el cobro ni modifica nuevamente su cuenta corriente.</p><h2>Instrumento recibido por el cliente</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>` : `<h2>Detalle de instrumentos</h2><table><thead>${instrumentHeader}</thead><tbody>${instrumentRows}</tbody></table>`}
   <h2>${payment.tipo === "COMPENSACION" ? "Liquidaciones / saldos aplicados" : payment.tipo === "PAGO" ? "Importes aplicados a cada vencimiento" : "Importes cobrados / vencimientos cancelados"}</h2>
@@ -8896,13 +8965,15 @@ function currentAccountOperationCell(movement, known, viewMode) {
   return `${operation}<br><small>${plainNumberValue(heads)} ${heads === 1 ? "cabeza" : "cabezas"}</small>`;
 }
 
-function currentAccountVoucherCell(movement) {
+function currentAccountVoucherCell(movement, payment) {
   const number = String(movement.paymentId || "").trim();
   const reference = String(movement.comprobante || "").trim();
   if (!number) return escapeHtml(reference || "-");
   const detail = reference && reference !== "-" && normalizeSearch(reference) !== normalizeSearch(number)
     ? `<br><small class="subtle">${escapeHtml(reference)}</small>` : "";
-  return `<strong style="white-space:nowrap">${escapeHtml(number)}</strong>${detail}`;
+  const overpayment = payment?.tipo === "COBRO" && !payment.anulado && Number(payment.saldoFavor) > 0
+    ? `<br><small class="subtle">Saldo a favor disponible: ${moneyValue(currentAccountAdvanceAvailable(payment))}</small>` : "";
+  return `<strong style="white-space:nowrap">${escapeHtml(number)}</strong>${detail}${overpayment}`;
 }
 
 function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode = "CLIENTE") {
@@ -8968,7 +9039,7 @@ function currentAccountReportMovementRows(rows, imputationsByMovement, viewMode 
       <td>${escapeHtml(movement.vencimiento || "-")}</td>
       <td>${escapeHtml(movement.cliente || "-")}</td>
       <td>${escapeHtml(conceptDisplay)}</td>
-      <td>${currentAccountVoucherCell(movement)}</td>
+      <td>${currentAccountVoucherCell(movement, payment)}</td>
       <td>${currentAccountOperationCell(movement, operationsWithHeads, viewMode)}</td>
       <td class="amount ${amountDisplay.value < 0 ? "negative" : "positive"}">${amountDisplay.text}</td>
       <td class="amount">${imputed === null ? "-" : moneyValue(imputed)}</td>
@@ -9809,7 +9880,10 @@ function exportCurrentAccountCalendarCsv() {
   message.className = "form-message ok";
 }
 
+let currentAccountPaymentSaving = false;
 async function saveCurrentAccountPayment(printReceipt = false) {
+  if (currentAccountPaymentSaving) return;
+  currentAccountPaymentSaving = true;
   try {
     const paymentType = $("#cc-payment-type").value;
     const selectedRows = selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked");
@@ -9843,7 +9917,19 @@ async function saveCurrentAccountPayment(printReceipt = false) {
             label: $("#cc-fund-origin-label").value.trim() || `${fundSource.label} - ${fundSource.method}`
           }
         : null;
-    const balanceCredit = confirmCurrentAccountPaymentDifference(accountImpactAmount, selectedRows, paymentType);
+    const advances = selectedCurrentAccountAdvances();
+    const credit = advances.reduce((sum, row) => sum + Math.round(row.importe * 100), 0) / 100;
+    const amountToImpute = Math.round((amount + credit) * 100) / 100;
+    if (advances.length) {
+      if (paymentType !== "COBRO" || $("#cc-counterparty-enabled").checked || advances.some((row) => row.importe <= 0) || amount <= 0) {
+        throw new Error("Para aplicar el saldo, ingrese el dinero nuevo recibido y no marque imputacion doble.");
+      }
+      const selectedCents = selectedRows.reduce((sum, row) => sum + Math.round(row.pending * 100), 0);
+      if (!selectedRows.length || selectedRows.some((row) => row.signedPending <= 0) || Math.round(amountToImpute * 100) > selectedCents) {
+        throw new Error("Seleccione vencimientos a cobrar por al menos el dinero nuevo mas el saldo a favor aplicado.");
+      }
+    }
+    const balanceCredit = advances.length ? 0 : confirmCurrentAccountPaymentDifference(accountImpactAmount, selectedRows, paymentType);
     if (balanceCredit === null) return;
     let counterpartyBalanceCredit = 0;
     if ($("#cc-counterparty-enabled").checked) {
@@ -9863,6 +9949,7 @@ async function saveCurrentAccountPayment(printReceipt = false) {
         referencia: $("#cc-payment-reference").value,
         observacion: $("#cc-payment-notes").value,
         saldoFavor: balanceCredit,
+        aplicacionesSaldoFavor: advances,
         cuentaAsociada: $("#cc-payment-associated-account").value,
         tipoOrigen: $("#cc-payment-origin-type").value,
         compensationOriginId: compensationOrigin?.id,
@@ -9872,7 +9959,7 @@ async function saveCurrentAccountPayment(printReceipt = false) {
         instrumentos: currentPaymentInstruments,
         imputaciones: paymentType === "FONDO" ? [] : plan
           ? plan.applications
-          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amount, paymentType),
+          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amountToImpute, paymentType),
         contrapartida: $("#cc-counterparty-enabled").checked ? {
           tipo: $("#cc-counterparty-type").value,
           cliente: $("#cc-counterparty-client").value,
@@ -9891,6 +9978,8 @@ async function saveCurrentAccountPayment(printReceipt = false) {
   } catch (error) {
     $("#cc-payment-message").textContent = error.message;
     $("#cc-payment-message").className = "form-message error";
+  } finally {
+    currentAccountPaymentSaving = false;
   }
 }
 
@@ -13568,6 +13657,12 @@ async function init() {
   $("#cc-print-report").addEventListener("click", () => printCurrentAccountReport());
   $("#cc-download-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "ESTADO"));
   $("#cc-download-due-excel").addEventListener("click", (event) => downloadCurrentAccountExcel(event, "VENCIMIENTOS"));
+  $("#cc-overpayment-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cc-overpayment-receipt]");
+    if (!button) return;
+    const receipt = (state.cuenta?.pagos || []).find((row) => row.id === button.dataset.ccOverpaymentReceipt);
+    if (receipt) printCurrentAccountReceipt(receipt);
+  });
   $("#cc-account-layout").addEventListener("change", renderCuentaCorriente);
   $("#cc-operation-list").addEventListener("click", (event) => {
     const button = event.target.closest("[data-cc-payment-receipt]");
@@ -14018,6 +14113,14 @@ async function init() {
     renderCurrentAccountImputations();
     renderCurrentAccountCounterpartyImputations();
   });
+  $("#cc-apply-advance-body").addEventListener("change", (event) => {
+    if (event.target.matches("[data-cc-apply-advance]")) {
+      event.target.closest("tr").querySelector("[data-cc-advance-amount]").disabled = !event.target.checked;
+    }
+    refreshCurrentAccountAdvanceSummary();
+  });
+  $("#cc-apply-advance-body").addEventListener("input", refreshCurrentAccountAdvanceSummary);
+  $("#cc-payment-amount").addEventListener("input", refreshCurrentAccountAdvanceSummary);
   $("#cc-counterparty-enabled").addEventListener("change", () => {
     $("#cc-counterparty-panel").hidden = !$("#cc-counterparty-enabled").checked;
     renderCurrentAccountCounterpartyImputations();

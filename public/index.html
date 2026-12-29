@@ -2362,6 +2362,10 @@
               </div>
               <p class="subtle" id="cc-fund-source-help">Primero seleccione el cliente para ver sus pagos registrados.</p>
             </div>
+            <div class="cc-subpanel" id="cc-apply-advance-panel" hidden>
+              <div class="panel-head"><h3>Aplicar saldo a favor</h3><span class="subtle" id="cc-apply-advance-summary"></span></div>
+              <div class="table-wrap compact-table"><table><thead><tr><th>Aplicar</th><th>Recibo de origen</th><th>Disponible</th><th>Importe a usar</th></tr></thead><tbody id="cc-apply-advance-body"></tbody></table></div>
+            </div>
             <div class="cc-subpanel" id="cc-imputation-panel">
               <div class="panel-head"><h3 id="cc-imputation-title">Imputar pendientes / descontar comisiones y gastos</h3><span class="subtle" id="cc-imputation-summary">Seleccione un cliente</span></div>
               <label class="check-field"><input type="checkbox" id="cc-discount-only"> Descontar gastos/comisiones y dejar saldo pendiente</label>
@@ -2379,6 +2383,21 @@
             <div><span>Saldo</span><strong id="cc-selected-balance">$ 0,00</strong></div>
             <div id="cc-consignee-receivable-card" hidden><span>A recibir de la consignataria</span><strong id="cc-consignee-receivable-total">$ 0,00</strong></div>
             <div><span>Movimientos</span><strong id="cc-selected-count">0</strong></div>
+          </div>
+          <div class="cc-subpanel" id="cc-overpayment-panel" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Saldos a favor registrados en cobros</h3>
+                <p class="subtle">Excedentes de cobros, con su saldo disponible y el historial de aplicaciones.</p>
+              </div>
+              <strong id="cc-overpayment-total"></strong>
+            </div>
+            <div class="table-wrap compact-table">
+              <table>
+                <thead><tr><th>Fecha</th><th>Cliente</th><th>Recibo</th><th>Cuenta asociada</th><th>Excedente registrado</th><th>Disponible</th><th>Aplicaciones</th><th>Acciones</th></tr></thead>
+                <tbody id="cc-overpayment-body"></tbody>
+              </table>
+            </div>
           </div>
           <div class="cc-subpanel" id="cc-associated-balance-panel" hidden>
             <div class="panel-head">
@@ -3056,7 +3075,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=excel-numero-recibo-separado"></script>
+  <script src="/app.js?v=aplicar-saldo-a-favor-en-cobros"></script>
   </body>
 </html>
 
