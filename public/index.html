@@ -1446,6 +1446,7 @@
             <p class="subtle">Inicie una carga nueva o abra una operacion existente para continuarla.</p>
           </div>
           <div class="form-actions">
+            <button type="button" class="ghost-button" id="operation-return-commissionist" hidden>Volver a Comisionistas</button>
             <button type="button" class="primary-button" id="operation-start-new">Nueva operacion</button>
             <button type="button" class="ghost-button" id="operation-show-history">Ver operaciones cargadas</button>
           </div>
@@ -2157,22 +2158,30 @@
               </div>
               <div class="report-sheet" id="report-sheet"></div>
             </div>
-            <div class="table-wrap operation-history-wrap" id="operation-history-wrap" hidden>
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Fecha</th>
-                    <th>Tipo</th>
-                    <th>Vendedor</th>
-                    <th>Comprador</th>
-                    <th>Total</th>
-                    <th>Estado</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody id="operaciones-body"></tbody>
-              </table>
+            <div id="operation-history-wrap" hidden>
+              <div class="panel-head">
+                <label for="operation-history-search">Buscar operaciones cargadas
+                  <input id="operation-history-search" type="search" placeholder="Nro. de operacion o cliente" autocomplete="off">
+                </label>
+                <span class="subtle" id="operation-history-count" aria-live="polite"></span>
+              </div>
+              <div class="table-wrap operation-history-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>Fecha</th>
+                      <th>Tipo</th>
+                      <th>Vendedor</th>
+                      <th>Comprador</th>
+                      <th>Total</th>
+                      <th>Estado</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="operaciones-body"></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -3005,6 +3014,7 @@
                   <th>Facturar</th>
                   <th>Fecha</th>
                   <th>Comprobante</th>
+                  <th>Nro. operacion</th>
                   <th>Cliente / detalle</th>
                   <th>Total pendiente</th>
                 </tr>
@@ -3037,6 +3047,7 @@
                 <tr>
                   <th>Fecha</th>
                   <th>Periodo / comprobante</th>
+                  <th>Nro. operacion</th>
                   <th>Facturado</th>
                   <th>Efectivo</th>
                   <th>Total</th>
@@ -3105,7 +3116,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=recibos-internos-de-pago"></script>
+  <script src="/app.js?v=recibos-internos-importe-pesos"></script>
   </body>
 </html>
 

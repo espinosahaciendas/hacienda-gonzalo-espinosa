@@ -34,6 +34,8 @@ const state = {
   editingExternalDueRowId: "",
   commissionistRows: [],
   commissionistPage: 1,
+  commissionistOperationOpening: false,
+  commissionistOperationReturn: null,
   operationSearchRows: [],
   operationSearchPage: 1,
   buyerSummaryRows: [],
@@ -205,6 +207,18 @@ function setView(view) {
   if (view === "campos") loadFieldModuleData();
   if (!state.restoringHistory && previousView !== view) {
     window.history.pushState({ view }, "", `#${view}`);
+  }
+  $("#operation-return-commissionist").hidden = view !== "operaciones" || !state.commissionistOperationReturn;
+  if (previousView === "operaciones" && view !== previousView) {
+    const origin = state.commissionistOperationReturn;
+    state.commissionistOperationReturn = null;
+    if (origin && view === "comisionistas") {
+      window.requestAnimationFrame(() => {
+        if (state.vista !== view) return;
+        (origin.button.isConnected ? origin.button : $("#commissionist-load")).focus({ preventScroll: true });
+        window.scrollTo(0, origin.scrollY);
+      });
+    }
   }
 }
 
@@ -1023,6 +1037,39 @@ function printInternalReceipt(row, popup = window.open("", "_blank", "width=900,
   popup.document.write(internalReceiptPrintHtml(row, `${window.location.origin}/logo-espinosa-blanco.png`));
   finishPrintPopup(popup);
   return true;
+}
+
+function formatInternalReceiptAmount(event) {
+  if (event.isComposing) return;
+  const input = event.target;
+  const cursor = input.selectionStart;
+  let text = input.value;
+  if (event.inputType === "insertText" && event.data === "." && !text.includes(",")) {
+    text = text.slice(0, cursor - 1) + "," + text.slice(cursor);
+  }
+  const pasted = event.inputType === "insertFromPaste" || event.inputType === "insertFromDrop";
+  const digitsAfterCursor = text.slice(cursor).replace(/[^\d,]/g, "").length;
+  let amount = text.replace(/\s/g, "").replace(/^\$/, "");
+  if (pasted && /^\d{1,3}(,\d{3})+\.\d{1,2}$/.test(amount)) {
+    amount = amount.replace(/,/g, "").replace(".", ",");
+  } else if (pasted && /^\d*\.\d{1,2}$/.test(amount)) {
+    amount = amount.replace(".", ",");
+  }
+  if (!/^[\d.]*,?\d*$/.test(amount)) return;
+  if (!/\d/.test(amount) && !amount.includes(",")) {
+    input.value = "";
+    return;
+  }
+  const [integer, cents] = amount.replace(/\./g, "").split(",");
+  const grouped = (integer || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  const formatted = `$ ${grouped}${cents === undefined ? "" : `,${cents}`}`;
+  if (input.value === formatted) return;
+  input.value = formatted;
+  let position = formatted.length;
+  for (let remaining = digitsAfterCursor; position > 2 && remaining > 0;) {
+    if (/[\d,]/.test(formatted[--position])) remaining -= 1;
+  }
+  input.setSelectionRange(position, position);
 }
 
 async function saveInternalReceipt(event) {
@@ -6695,6 +6742,45 @@ function commissionistDetailFromObservation(observation) {
   }
 }
 
+function commissionistOperationNumbers(movement, detail) {
+  const items = Array.isArray(detail?.items) ? detail.items : [];
+  return [...new Set([movement.operacion, ...items.map((item) => item?.operacion || item?.id)]
+    .map((value) => String(value || "").trim())
+    .filter((value) => /^\d{4}-\d{4,}$/.test(value)))];
+}
+
+function commissionistOperationButtonHtml(number) {
+  const id = escapeHtml(number);
+  return `<button type="button" class="small-button" data-commissionist-open-operation="${id}" aria-label="Ver operacion ${id}">${id}</button>`;
+}
+
+function commissionistOperationNumbersHtml(numbers) {
+  const buttons = numbers.map(commissionistOperationButtonHtml);
+  if (buttons.length <= 3) return buttons.join("<br>") || "-";
+  return `${buttons[0]}<details><summary>${buttons.length - 1} mas</summary>${buttons.slice(1).join("<br>")}</details>`;
+}
+
+async function openCommissionistOperation(button) {
+  if (state.commissionistOperationOpening) return;
+  const operationId = button.dataset.commissionistOpenOperation;
+  const origin = { button, scrollY: window.scrollY };
+  state.commissionistOperationOpening = true;
+  button.disabled = true;
+  try {
+    await openSale(operationId);
+    if (state.vista !== "comisionistas") return;
+    state.commissionistOperationReturn = origin;
+    setView("operaciones");
+    $("#operation-return-commissionist").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  } catch (error) {
+    if (state.vista === "comisionistas") window.alert(`No se pudo abrir la operacion ${operationId}. ${error.message}`);
+  } finally {
+    state.commissionistOperationOpening = false;
+    button.disabled = false;
+  }
+}
+
 function commissionistDetailSubtotals(rows) {
   return rows.reduce((totals, row) => {
     const bucket = isCashDetailRow(row) ? "efectivo" : "facturado";
@@ -6757,6 +6843,7 @@ function commissionistStatusRows(commissionistName = $("#commissionist-client")?
       return {
         id: movement.id,
         fecha: movement.fecha || movement.vencimiento || "",
+        operationNumbers: commissionistOperationNumbers(movement, detail),
         comprobante: movement.facturaComision
           ? `${movement.facturaComision} (${movement.comprobante || "-"})`
           : movement.comprobante || (detail?.periodoDesde && detail?.periodoHasta ? `${detail.periodoDesde} / ${detail.periodoHasta}` : "-"),
@@ -6792,6 +6879,7 @@ function renderCommissionistStatus() {
     ? rows.map((row) => `<tr>
         <td>${escapeHtml(row.fecha || "-")}</td>
         <td>${escapeHtml(row.comprobante || "-")}</td>
+        <td>${commissionistOperationNumbersHtml(row.operationNumbers)}</td>
         <td class="amount">${moneyValue(row.facturado)}</td>
         <td class="amount">${moneyValue(row.efectivo)}</td>
         <td class="amount">${moneyValue(row.total)}</td>
@@ -6799,7 +6887,7 @@ function renderCommissionistStatus() {
         <td>${escapeHtml(row.pending > 0.01 ? row.estado : "PAGADO")}</td>
         <td>${row.canDelete ? `<button type="button" class="small-button danger-button" data-commissionist-status-delete="${escapeHtml(row.id)}">Anular</button>` : "-"}</td>
       </tr>`).join("")
-    : `<tr><td colspan="8">Seleccione un comisionista para ver su estado.</td></tr>`;
+    : `<tr><td colspan="9">Seleccione un comisionista para ver su estado.</td></tr>`;
 }
 
 function isCashDetailRow(row) {
@@ -7378,6 +7466,7 @@ function openCurrentAccountPanel(panelId) {
     $("#cc-payment-client").value = $("#cc-client-search").value;
     $("#cc-payment-type").value = openCurrentAccountSuggestedPaymentType($("#cc-payment-client").value);
     $("#cc-payment-date").value = today;
+    currentAccountCollectionAmountManual = false;
     setMoneyInput("#cc-payment-amount", 0);
     $("#cc-payment-reference").value = "";
     $("#cc-payment-notes").value = "";
@@ -8032,12 +8121,20 @@ function selectedCurrentAccountAdvances() {
   }));
 }
 
-function refreshCurrentAccountAdvanceSummary() {
-  const total = selectedCurrentAccountAdvances().reduce((sum, row) => sum + Math.round(row.importe * 100), 0) / 100;
+let currentAccountCollectionAmountManual = false;
+
+function refreshCurrentAccountAdvanceSummary({ updateSuggestedAmount = false } = {}) {
+  const advanceCents = selectedCurrentAccountAdvances().reduce((sum, row) => sum + Math.round(row.importe * 100), 0);
+  const isCollection = $("#cc-payment-type").value === "COBRO";
+  const selected = isCollection ? selectedCurrentAccountImputationRows("[data-cc-impute]:checked, [data-cc-impute-group]:checked") : [];
+  const selectedCents = selected.reduce((sum, row) => sum + Math.round(row.pending * 100), 0);
+  const netCents = Math.max(0, selectedCents - advanceCents);
+  if (updateSuggestedAmount && isCollection && selected.length && !currentAccountCollectionAmountManual && !currentPaymentInstruments.length) {
+    setMoneyInput("#cc-payment-amount", netCents / 100);
+  }
   const received = numberValue("#cc-payment-amount");
-  $("#cc-apply-advance-summary").textContent = total > 0
-    ? `Cobro nuevo: ${moneyValue(received)} | Saldo a favor: ${moneyValue(total)} | Total a imputar: ${moneyValue(received + total)}`
-    : "";
+  $("#cc-apply-advance-summary").textContent = advanceCents > 0
+    ? `Pendiente seleccionado: ${moneyValue(selectedCents / 100)} | Saldo a favor: ${moneyValue(advanceCents / 100)} | Neto a cobrar: ${moneyValue(netCents / 100)} | Cobro ingresado: ${moneyValue(received)}` : "";
 }
 
 function renderCurrentAccountAdvancesToApply() {
@@ -8114,7 +8211,7 @@ function refreshPrimaryImputationSummary() {
     selector: "[data-cc-impute]:checked, [data-cc-impute-group]:checked",
     summarySelector: "#cc-imputation-summary",
     availableText: available ? `${available} pendiente/s disponibles` : "Sin pendientes para imputar",
-    updatePaymentAmount: !selectedCurrentAccountAdvances().length
+    updatePaymentAmount: $("#cc-payment-type").value !== "COBRO"
   });
     if ($("#cc-payment-type").value === "COMPENSACION" && selected.length) {
     const remainder = signedTotal - compensationSigned;
@@ -8130,7 +8227,7 @@ function refreshPrimaryImputationSummary() {
     }
   }
   renderCompensationBalancePreview();
-  refreshCurrentAccountAdvanceSummary();
+  refreshCurrentAccountAdvanceSummary({ updateSuggestedAmount: true });
 }
 
 function refreshCounterpartyImputationSummary() {
@@ -8195,6 +8292,7 @@ function renderCurrentAccountInstruments() {
   $("#cc-instrument-body").innerHTML = currentPaymentInstruments.length
     ? currentPaymentInstruments.map((item) => `<tr><td>${escapeHtml(item.medio)}</td><td>${item.aplicacion === "GASTO" ? "Pago de gasto / tercero" : "Entrega al cliente"}</td><td>${escapeHtml(item.fecha)}</td><td>${escapeHtml(item.referencia || "-")}</td><td>${item.dolarCantidad ? `USD ${plainNumberValue(item.dolarCantidad)}` : "-"}</td><td>${item.dolarCotizacion ? moneyValue(item.dolarCotizacion) : "-"}</td><td>${moneyValue(item.importe)}</td><td><button type="button" class="small-button danger-button" data-cc-remove-instrument="${escapeHtml(item.id)}">Quitar</button></td></tr>`).join("")
     : `<tr><td colspan="8">Sin instrumentos cargados.</td></tr>`;
+  refreshCurrentAccountAdvanceSummary({ updateSuggestedAmount: selectedCurrentAccountAdvances().length > 0 });
 }
 
 function compensationSummary(payment) {
@@ -10355,6 +10453,7 @@ function pendingCommissionistAccountRows(commissionist, from, to, alreadyLiquida
       return {
         id: movement.id,
         operacion: movement.operacion || movement.id,
+        operationNumbers: commissionistOperationNumbers(movement, detail),
         fecha: movement.fecha || movement.vencimiento,
         origen: "Comision pendiente CC",
         cuenta: movement.consignataria || movement.cliente || commissionist,
@@ -10405,11 +10504,12 @@ function renderCommissionistRows() {
             <td><input type="checkbox" data-commissionist-invoice-row="${escapeHtml(row.id)}" ${row.invoiceSelected ? "checked" : ""}></td>
             <td>${escapeHtml(row.fecha || "-")}</td>
             <td>${escapeHtml(row.comprobante || "-")}</td>
+            <td>${commissionistOperationNumbersHtml(row.operationNumbers)}</td>
             <td>${escapeHtml([row.clienteLiquidado || row.vendedor, commissionistRowKindLabel(row), row.contraparteOperacion || row.comprador].filter(Boolean).join(" / ") || "-")}</td>
             <td>${moneyValue(commission)}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="5">Sin comisiones de cuenta corriente listas para facturar.</td></tr>`;
+      : `<tr><td colspan="6">Sin comisiones de cuenta corriente listas para facturar.</td></tr>`;
   }
   $("#commissionist-summary").textContent = selectedRows.length
     ? `${selectedRows.length} item/s - base ${moneyValue(selectedBase)} - facturado ${moneyValue(selectedTotals.facturado)} - efectivo ${moneyValue(selectedTotals.efectivo)} - total ${moneyValue(selectedCommission)}`
@@ -10421,7 +10521,7 @@ function renderCommissionistRows() {
           <td><input type="checkbox" data-commissionist-row="${escapeHtml(row.id)}" ${row.selected ? "checked" : ""} ${row.noGenerate ? "disabled" : ""}></td>
           <td>-</td>
           <td>${escapeHtml(row.fecha || "-")}</td>
-          <td>${escapeHtml(row.operacion || row.id)}</td>
+          <td>${commissionistOperationNumbers(row).length ? commissionistOperationButtonHtml(row.operacion) : escapeHtml(row.operacion || row.id)}</td>
           <td>${escapeHtml(row.cuenta || row.vendedor || "-")}</td>
           <td>${escapeHtml(row.liquidoA || "-")}</td>
           <td>${escapeHtml(row.clienteLiquidado || row.vendedor || "-")}</td>
@@ -10939,8 +11039,20 @@ function renderClientNameSuggestions() {
     : `<div class="suggestion-empty">No aparece un cliente existente con ese nombre.</div>`;
 }
 
+function filterOperationHistory(operations, query) {
+  const normalize = (value) => normalizeSearch(String(value || "").replace(/[-_]/g, " "));
+  const terms = normalize(query).split(" ").filter(Boolean);
+  if (!terms.length) return operations;
+  return operations.filter((operation) => {
+    const fields = [operation.id, operation.vendedor, operation.comprador, operation.consignataria].map(normalize);
+    return terms.every((term) => fields.some((field) => field.includes(term)));
+  });
+}
+
 function renderOperaciones() {
-  $("#operaciones-body").innerHTML = state.operaciones
+  const operations = filterOperationHistory(state.operaciones, $("#operation-history-search").value);
+  $("#operation-history-count").textContent = `${operations.length} de ${state.operaciones.length} operaciones`;
+  $("#operaciones-body").innerHTML = operations.length ? operations
     .map((operation) => {
       const statusInfo = operationSearchStatusInfo(operation);
       return `
@@ -10955,7 +11067,7 @@ function renderOperaciones() {
         <td>${statusInfo.annulled ? '<span class="subtle">Sin acciones</span>' : statusInfo.derived ? `<div class="operation-row-actions"><span class="subtle">Registro comercial</span><button type="button" class="operation-action-button operation-action-view" data-view-derived-operation="${escapeHtml(operation.id)}" title="Ver carga original" aria-label="Ver carga original de la operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#128065;</span></button><button type="button" class="operation-action-button operation-action-reactivate" data-reactivate-operation="${escapeHtml(operation.id)}" title="Reactivar operacion" aria-label="Reactivar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8634;</span></button></div>` : `<div class="operation-row-actions"><button type="button" class="operation-action-button operation-action-open" data-open-sale="${escapeHtml(operation.id)}" title="Continuar operacion" aria-label="Continuar operacion ${escapeHtml(operation.id)}"><span aria-hidden="true">&#8594;</span></button>${statusInfo.pending ? `<button type="button" class="operation-action-button operation-action-derive" data-derive-operation="${escapeHtml(operation.id)}" title="Derivar a movimiento externo" aria-label="Derivar operacion ${escapeHtml(operation.id)} a movimiento externo"><span aria-hidden="true">&#8599;</span></button>` : ""}</div>`}</td>
       </tr>
     `;})
-    .join("");
+    .join("") : `<tr><td colspan="8">${state.operaciones.length ? "No se encontraron operaciones para esta busqueda." : "No hay operaciones cargadas."}</td></tr>`;
 }
 
 function handleClientSearchInput() {
@@ -13801,6 +13913,11 @@ async function init() {
   $("#commissionist-client").addEventListener("change", renderCommissionistStatus);
   $("#commissionist-body").addEventListener("change", handleCommissionistSelectionChange);
   $("#commissionist-invoice-body").addEventListener("change", handleCommissionistSelectionChange);
+  $("#comisionistas").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-commissionist-open-operation]");
+    if (button) openCommissionistOperation(button);
+  });
+  $("#operation-return-commissionist").addEventListener("click", () => window.history.back());
   $("#commissionist-status-body").addEventListener("click", async (event) => {
     const button = event.target.closest("[data-commissionist-status-delete]");
     if (!button) return;
@@ -13918,7 +14035,12 @@ async function init() {
   $all("[data-cash-tab]").forEach((button) => {
     button.addEventListener("click", () => setCashTab(button.dataset.cashTab));
   });
-  $("#cash-internal-receipt-form").addEventListener("submit", saveInternalReceipt);
+  const internalReceiptForm = $("#cash-internal-receipt-form");
+  internalReceiptForm.addEventListener("submit", saveInternalReceipt);
+  internalReceiptForm.elements.importe.addEventListener("input", formatInternalReceiptAmount);
+  internalReceiptForm.elements.importe.addEventListener("blur", ({ target }) => {
+    if (target.value && /^\$ [\d.]+(?:,\d*)?$/.test(target.value)) formatMoneyInput(target);
+  });
   $("#cash-internal-receipt-search").addEventListener("input", renderInternalReceipts);
   $("#cash-internal-receipt-body").addEventListener("click", handleInternalReceiptsClick);
   $("#cash-rec-form").addEventListener("submit", saveCashReconciliation);
@@ -14324,6 +14446,7 @@ async function init() {
   $("#cc-save-payment").addEventListener("click", () => saveCurrentAccountPayment());
   $("#cc-save-payment-receipt").addEventListener("click", () => saveCurrentAccountPayment(true));
   $("#cc-payment-client").addEventListener("input", () => {
+    currentAccountCollectionAmountManual = false;
     renderCurrentAccountImputations();
     if ($("#cc-payment-type").value === "FONDO") renderFundSourceOptions();
     renderCompensationBalancePreview();
@@ -14331,6 +14454,7 @@ async function init() {
   $("#cc-comp-origin").addEventListener("change", refreshPrimaryImputationSummary);
   $("#cc-fund-source").addEventListener("change", syncSelectedFundSource);
   $("#cc-payment-type").addEventListener("change", () => {
+    currentAccountCollectionAmountManual = false;
     $("#cc-counterparty-type").value = $("#cc-payment-type").value === "PAGO" ? "COBRO" : "PAGO";
     syncCurrentAccountPaymentMode();
     renderCurrentAccountImputations();
@@ -14340,10 +14464,15 @@ async function init() {
     if (event.target.matches("[data-cc-apply-advance]")) {
       event.target.closest("tr").querySelector("[data-cc-advance-amount]").disabled = !event.target.checked;
     }
+    refreshCurrentAccountAdvanceSummary({ updateSuggestedAmount: true });
+  });
+  $("#cc-apply-advance-body").addEventListener("input", (event) => {
+    if (event.target.matches("[data-cc-advance-amount]")) refreshCurrentAccountAdvanceSummary({ updateSuggestedAmount: true });
+  });
+  $("#cc-payment-amount").addEventListener("input", () => {
+    if ($("#cc-payment-type").value === "COBRO") currentAccountCollectionAmountManual = true;
     refreshCurrentAccountAdvanceSummary();
   });
-  $("#cc-apply-advance-body").addEventListener("input", refreshCurrentAccountAdvanceSummary);
-  $("#cc-payment-amount").addEventListener("input", refreshCurrentAccountAdvanceSummary);
   $("#cc-counterparty-enabled").addEventListener("change", () => {
     $("#cc-counterparty-panel").hidden = !$("#cc-counterparty-enabled").checked;
     renderCurrentAccountCounterpartyImputations();
@@ -14493,6 +14622,7 @@ async function init() {
   $("#operation-new").addEventListener("click", resetOperationForm);
   $("#operation-start-new").addEventListener("click", resetOperationForm);
   $("#operation-show-history").addEventListener("click", showOperationHistory);
+  $("#operation-history-search").addEventListener("input", renderOperaciones);
   $all("[data-operation-step]").forEach((button) => {
     button.addEventListener("click", () => setOperationStep(button.dataset.operationStep));
   });
