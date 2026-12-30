@@ -856,6 +856,27 @@ async function handleApi(req, res) {
     return;
   }
 
+  const anularReciboInternoMatch = parsed.pathname.match(/^\/api\/recibos-internos\/([^/]+)\/anular$/);
+  if (parsed.pathname === "/api/recibos-internos" || anularReciboInternoMatch) {
+    if (session.rol !== "ADMIN") {
+      sendJson(res, 403, { error: "Solo un usuario administrador puede acceder a los recibos internos." });
+      return;
+    }
+    if (parsed.pathname === "/api/recibos-internos" && req.method === "GET") {
+      sendJson(res, 200, await dataSource.getRecibosInternos());
+      return;
+    }
+    if (parsed.pathname === "/api/recibos-internos" && req.method === "POST") {
+      const body = await readBody(req);
+      sendJson(res, 201, { item: await dataSource.saveReciboInterno(body) });
+      return;
+    }
+    if (anularReciboInternoMatch && req.method === "POST") {
+      sendJson(res, 200, { item: await dataSource.anularReciboInterno(decodeURIComponent(anularReciboInternoMatch[1])) });
+      return;
+    }
+  }
+
   if (parsed.pathname === "/api/caja-diaria") {
     if (req.method === "GET") {
       sendJson(res, 200, await dataSource.getCajaDiaria());

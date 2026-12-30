@@ -1809,6 +1809,7 @@ class BackupDataSource {
       commissionInvoices: asArray(backup.commissionInvoices),
       cajaDiaria: asArray(backup.cajaDiaria),
       cajaConciliaciones: asArray(backup.cajaConciliaciones),
+      recibosInternos: asArray(backup.recibosInternos),
       fieldContracts: asArray(backup.fieldContracts),
       fieldLeases: asArray(backup.fieldLeases),
       fieldCretalBills: asArray(backup.fieldCretalBills),
@@ -3315,6 +3316,46 @@ class BackupDataSource {
     return data.fieldCretalBills;
   }
 
+  async getRecibosInternos() {
+    return { items: asArray(this.readData().recibosInternos) };
+  }
+
+  async saveReciboInterno(input) {
+    const data = this.readData();
+    const rows = asArray(data.recibosInternos);
+    const fechaIso = formatDateForDb(input.fecha);
+    const fecha = formatDateLocal(parseDateLoose(fechaIso));
+    const destinatario = normalizeText(input.destinatario);
+    const porOrdenDe = normalizeText(input.porOrdenDe);
+    const concepto = normalizeText(input.concepto);
+    const notaInterna = normalizeText(input.notaInterna);
+    const medio = normalizeText(input.medio);
+    const cents = Math.round(parseMoney(input.importe) * 100);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fechaIso) || fecha !== formatDateForDisplay(fechaIso)
+      || !destinatario || destinatario.length > 160 || porOrdenDe.length > 160 || !concepto || concepto.length > 500
+      || notaInterna.length > 1000 || !Number.isSafeInteger(cents) || cents <= 0
+      || !["Efectivo", "Transferencia", "E-cheq", "Cheque", "Otro"].includes(medio)) {
+      throw Object.assign(new Error("Revise la fecha, el importe, la persona que recibe y el concepto."), { statusCode: 400 });
+    }
+    const max = rows.reduce((highest, item) => Math.max(highest, Number(/^RI-20\d{2}-(\d+)$/.exec(item.id)?.[1] || 0)), 0);
+    const item = { id: `RI-${formatOperationCode(max + 1)}`, fecha, destinatario, porOrdenDe, concepto, notaInterna,
+      importe: cents / 100, medio, creadoEn: new Date().toISOString() };
+    data.recibosInternos = [item, ...rows];
+    this.saveData(data);
+    return item;
+  }
+
+  async anularReciboInterno(id) {
+    const data = this.readData();
+    const item = asArray(data.recibosInternos).find((row) => row.id === id);
+    if (!item) throw Object.assign(new Error("No se encontro el recibo interno."), { statusCode: 404 });
+    if (!item.anuladoEn) {
+      item.anuladoEn = new Date().toISOString();
+      this.saveData(data);
+    }
+    return item;
+  }
+
   async getCajaDiaria() {
     const data = this.readData();
     const items = asArray(data.cajaDiaria)
@@ -4325,6 +4366,9 @@ class PostgresJsonDataSource extends BackupDataSource {
   async saveFieldLease(input) { return this.withRemoteData(() => super.saveFieldLease(input), true); }
   async deleteFieldLease(itemId) { return this.withRemoteData(() => super.deleteFieldLease(itemId), true); }
   async getCajaDiaria() { return this.withRemoteData(() => super.getCajaDiaria()); }
+  async getRecibosInternos() { return this.withRemoteData(() => super.getRecibosInternos()); }
+  async saveReciboInterno(input) { return this.withRemoteData(() => super.saveReciboInterno(input), true); }
+  async anularReciboInterno(id) { return this.withRemoteData(() => super.anularReciboInterno(id), true); }
   async saveCajaDiaria(input) { return this.withRemoteData(() => super.saveCajaDiaria(input), true); }
   async deleteCajaDiaria(itemId) { return this.withRemoteData(() => super.deleteCajaDiaria(itemId), true); }
   async getCajaConciliaciones() { return this.withRemoteData(() => super.getCajaConciliaciones()); }
