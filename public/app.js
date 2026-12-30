@@ -34,6 +34,8 @@ const state = {
   editingExternalDueRowId: "",
   commissionistRows: [],
   commissionistPage: 1,
+  commissionistRefreshing: false,
+  commissionistRefreshFailed: false,
   commissionistOperationOpening: false,
   commissionistOperationReturn: null,
   operationSearchRows: [],
@@ -70,6 +72,11 @@ let periodStatsRequestId = 0;
 let operationSearchRequestId = 0;
 let periodStatsTimer = null;
 let operationSearchTimer = null;
+let operationDataVersion = 0;
+let accountDataVersion = 0;
+let loadedOperationVersion = 0;
+let loadedAccountVersion = 0;
+const sharedBusinessViews = new Map();
 const TABLE_PAGE_SIZE = 25;
 const APP_BUILD = "20261201-edicion-liquidacion-parcial-v38";
 const BUYER_PROVISIONAL_IVA_RATE = 0.105;
@@ -96,6 +103,7 @@ function finishPrintPopup(popup, autoPrint = false) {
 }
 
 async function fetchJson(path, options = {}) {
+  const originView = state.vista;
   const response = await fetch(path, {
     headers: options.body ? { "Content-Type": "application/json" } : undefined,
     ...options
@@ -104,7 +112,74 @@ async function fetchJson(path, options = {}) {
     const payload = await response.json().catch(() => ({}));
     throw new Error(payload.error || `No se pudo leer ${path}`);
   }
-  return response.json();
+  const payload = await response.json();
+  if (noteSharedBusinessWrite(path, options.method) && originView !== state.vista) {
+    refreshSharedBusinessView(state.vista);
+  }
+  return payload;
+}
+
+function noteSharedBusinessWrite(path, method = "GET") {
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(method)) return false;
+  if (/^\/api\/(operaciones|clientes)(?:\/|$)/.test(path)) {
+    operationDataVersion++;
+    accountDataVersion++;
+  } else if (/^\/api\/(cuenta-corriente|comisionistas|comisiones|caja-conciliaciones)(?:\/|$)/.test(path)) {
+    accountDataVersion++;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+async function refreshSharedBusinessView(view, { force = false } = {}) {
+  const needsOperations = ["operaciones", "resumenes", "tablero"].includes(view);
+  const needsAccount = ["operaciones", "cuenta", "comisionistas", "resumenes", "tablero", "consulta", "calendario"].includes(view);
+  if (!needsAccount) return;
+  const operationVersion = operationDataVersion;
+  const accountVersion = accountDataVersion;
+  const previous = sharedBusinessViews.get(view);
+  if (!force && (!needsOperations || (previous?.operationVersion ?? 0) === operationVersion)
+    && (previous?.accountVersion ?? 0) === accountVersion) return;
+  if (previous?.pending) return;
+  const refresh = { operationVersion, accountVersion, pending: true };
+  sharedBusinessViews.set(view, refresh);
+  try {
+    if (needsOperations && loadedOperationVersion < operationVersion) {
+      const { items } = await fetchJson("/api/operaciones", { cache: "no-store" });
+      if (loadedOperationVersion < operationVersion) {
+        state.operaciones = items || [];
+        loadedOperationVersion = operationVersion;
+        renderOperaciones();
+        renderMetrics();
+      }
+    }
+    if (view === "comisionistas" && $("#commissionist-client").value.trim()) {
+      if (!await refreshCommissionistOperations(true, { forceAccount: force })) throw new Error("No se actualizaron las comisiones.");
+    } else if (loadedAccountVersion < accountVersion) {
+      await reloadCurrentAccount();
+    }
+    if (view === "comisionistas") renderCommissionistStatus();
+    if (view === "resumenes") {
+      renderRealCommissionSummary();
+      const refreshPeriod = (previous?.operationVersion ?? 0) !== operationVersion;
+      await Promise.all([
+        renderOperationSearch(),
+        refreshPeriod && renderPeriodStats(),
+        refreshPeriod && state.buyerSummaryRows.length && loadBuyerSummaryOperations({ preserveSelection: true })
+      ]);
+    }
+  } catch (error) {
+    if (previous) sharedBusinessViews.set(view, previous);
+    else sharedBusinessViews.delete(view);
+    if (view === "cuenta") $("#cc-refresh-status").textContent = `No se pudo actualizar: ${error.message}`;
+    console.warn("No se pudo actualizar la vista", view, error);
+    return;
+  }
+  refresh.pending = false;
+  if (state.vista === view && (accountVersion !== accountDataVersion || (needsOperations && operationVersion !== operationDataVersion))) {
+    refreshSharedBusinessView(view);
+  }
 }
 
 async function fetchJsonOptional(path, fallback) {
@@ -209,6 +284,8 @@ function setView(view) {
     window.history.pushState({ view }, "", `#${view}`);
   }
   $("#operation-return-commissionist").hidden = view !== "operaciones" || !state.commissionistOperationReturn;
+  const returningToCommissionist = previousView === "operaciones" && view === "comisionistas" && Boolean(state.commissionistOperationReturn);
+  if (previousView !== view) refreshSharedBusinessView(view, { force: returningToCommissionist });
   if (previousView === "operaciones" && view !== previousView) {
     const origin = state.commissionistOperationReturn;
     state.commissionistOperationReturn = null;
@@ -336,6 +413,8 @@ async function logout() {
 }
 
 async function reloadAppData() {
+  const operationVersion = operationDataVersion;
+  const accountVersion = accountDataVersion;
   const [clientes, operaciones, cuenta, categorias, tabs] = await Promise.all([
     fetchJson("/api/clientes"),
     fetchJson("/api/operaciones"),
@@ -350,8 +429,14 @@ async function reloadAppData() {
   ]);
 
   state.clientes = clientes.items || [];
-  state.operaciones = operaciones.items || [];
-  state.cuenta = applyCommissionInvoiceMarks(cuenta);
+  if (loadedOperationVersion <= operationVersion) {
+    state.operaciones = operaciones.items || [];
+    loadedOperationVersion = operationVersion;
+  }
+  if (loadedAccountVersion <= accountVersion) {
+    state.cuenta = applyCommissionInvoiceMarks(cuenta);
+    loadedAccountVersion = accountVersion;
+  }
   state.categorias = categorias.items || [];
   state.tabRules = tabs.items || [];
   state.caja = caja || { items: [], total: 0, totalHoy: 0, totalMes: 0, pendienteRecuperar: 0 };
@@ -5882,7 +5967,7 @@ function renderBuyerSummaryGroups(rows = selectedBuyerSummaryRows(), mode = $("#
 
 const buyerSummaryFilterIds = ["side", "client", "from", "to"];
 
-async function loadBuyerSummaryOperations() {
+async function loadBuyerSummaryOperations({ preserveSelection = false } = {}) {
   const readFilters = () => buyerSummaryFilterIds.map((id) => $(`#buyer-summary-${id}`).value);
   const initial = readFilters();
   const [side, clientText, fromText, toText] = initial;
@@ -5898,6 +5983,8 @@ async function loadBuyerSummaryOperations() {
   const to = parseInputDate(toText);
   const filters = { side, client, from: from && dateOnly(from), to: to && dateOnly(to) };
   const button = $("#buyer-summary-load");
+  if (button.disabled) return;
+  const previous = new Map(preserveSelection ? state.buyerSummaryRows.map((row) => [String(row.operation.id), row]) : []);
   button.disabled = true;
   state.buyerSummaryRows = [];
   renderBuyerSummary();
@@ -5913,7 +6000,10 @@ async function loadBuyerSummaryOperations() {
     ));
     if (filtersChanged()) return;
     state.buyerSummaryRows = details.filter((operation) => buyerSummaryMatches(operation, filters))
-      .map((operation) => ({ operation, metrics: buyerSummaryMetrics(operation, side), selected: true, troop: "1" }))
+      .map((operation) => {
+        const prior = previous.get(String(operation.id));
+        return { operation, metrics: buyerSummaryMetrics(operation, side), selected: prior?.selected ?? !preserveSelection, troop: prior?.troop ?? "1" };
+      })
       .sort((a, b) => (operationSearchDate(a.operation)?.getTime() || 0) - (operationSearchDate(b.operation)?.getTime() || 0));
     renderBuyerSummary();
     message.textContent = state.buyerSummaryRows.length
@@ -7342,7 +7432,11 @@ function populateCommissionistClients() {
 }
 
 async function reloadCurrentAccount() {
-  state.cuenta = applyCommissionInvoiceMarks(await fetchJson("/api/cuenta-corriente/resumen", { cache: "no-store" }));
+  const version = accountDataVersion;
+  const account = await fetchJson("/api/cuenta-corriente/resumen", { cache: "no-store" });
+  if (version < loadedAccountVersion) return;
+  state.cuenta = applyCommissionInvoiceMarks(account);
+  loadedAccountVersion = version;
   renderMetrics();
   renderCuentaCorriente();
 }
@@ -10576,7 +10670,42 @@ function handleCommissionistSelectionChange(event) {
   renderCommissionistRows();
 }
 
-async function loadCommissionistOperations() {
+function preserveCommissionistSelection(rows, previousRows) {
+  const previousById = new Map(previousRows.map((row) => [String(row.id), row]));
+  return rows.map((row) => {
+    const previous = previousById.get(String(row.id));
+    if (!previous) return row;
+    return {
+      ...row,
+      selected: !row.noGenerate && !previous.noGenerate ? previous.selected : row.selected,
+      invoiceSelected: row.invoiceCandidate && previous.invoiceCandidate ? previous.invoiceSelected : row.invoiceSelected
+    };
+  });
+}
+
+async function refreshCommissionistOperations(preserveSelection = false, { forceAccount = true } = {}) {
+  if (state.commissionistRefreshing) return;
+  const message = $("#commissionist-message");
+  state.commissionistRefreshing = true;
+  message.textContent = "Actualizando comisiones...";
+  message.className = "form-message";
+  try {
+    if (forceAccount || loadedAccountVersion < accountDataVersion) await reloadCurrentAccount();
+    renderCommissionistStatus();
+    await loadCommissionistOperations({ preserveSelection });
+    state.commissionistRefreshFailed = false;
+    return true;
+  } catch (error) {
+    state.commissionistRefreshFailed = true;
+    message.textContent = `No se pudieron actualizar las comisiones: ${error.message}. Volve a usar Buscar operaciones.`;
+    message.className = "form-message error";
+    return false;
+  } finally {
+    state.commissionistRefreshing = false;
+  }
+}
+
+async function loadCommissionistOperations({ preserveSelection = false } = {}) {
   const from = $("#commissionist-from").value ? parseInputDate($("#commissionist-from").value) : null;
   const to = $("#commissionist-to").value ? parseInputDate($("#commissionist-to").value) : null;
   const fromText = $("#commissionist-from").value || "";
@@ -10599,7 +10728,7 @@ async function loadCommissionistOperations() {
       desde: fromText,
       hasta: toText
     });
-    const response = await fetchJson(`/api/comisionistas/operaciones?${query.toString()}`);
+    const response = await fetchJson(`/api/comisionistas/operaciones?${query.toString()}`, { cache: "no-store" });
     operationRows = Array.isArray(response.items) ? response.items : [];
   } catch (error) {
     const selectedKey = normalizeSearch(selectedCommissionist);
@@ -10631,7 +10760,7 @@ async function loadCommissionistOperations() {
         };
       });
   }
-  state.commissionistRows = operationRows
+  const eligibleOperationRows = operationRows
     .filter((detail) => !alreadyLiquidatedIds.has(String(detail.id)))
     .filter((detail) => !accountCommissionOperationIds.has(String(detail.id)))
     .filter((row) => Number(row.base || 0) > 0);
@@ -10669,9 +10798,10 @@ async function loadCommissionistOperations() {
   // La facturacion toma todas las comisiones ya generadas y pendientes en cuenta
   // corriente. El rango se usa solo para buscar operaciones nuevas del periodo.
   const accountRows = pendingCommissionistAccountRows(selectedCommissionist, null, null, alreadyLiquidatedIds);
-  state.commissionistRows = [...state.commissionistRows, ...accountRows, ...externalRows]
+  const rows = [...eligibleOperationRows, ...accountRows, ...externalRows]
     .sort((a, b) => (parseDisplayDate(a.fecha)?.getTime() || 0) - (parseDisplayDate(b.fecha)?.getTime() || 0));
-  state.commissionistPage = 1;
+  state.commissionistRows = preserveSelection ? preserveCommissionistSelection(rows, state.commissionistRows) : rows;
+  if (!preserveSelection) state.commissionistPage = 1;
   renderCommissionistRows();
   $("#commissionist-message").textContent = state.commissionistRows.length
     ? "Operaciones listas para revisar. Se excluyen las ya liquidadas al comisionista."
@@ -10680,6 +10810,7 @@ async function loadCommissionistOperations() {
 }
 
 async function generateCommissionistMovement() {
+  if (state.commissionistRefreshing || state.commissionistRefreshFailed) return;
   const client = $("#commissionist-client").value.trim();
   const percent = percentValue("#commissionist-percent");
   const selected = state.commissionistRows.filter((row) => row.selected && !row.noGenerate);
@@ -10752,6 +10883,7 @@ async function generateCommissionistMovement() {
 }
 
 async function generateCommissionistInvoice() {
+  if (state.commissionistRefreshing || state.commissionistRefreshFailed) return;
   const client = $("#commissionist-client").value.trim();
   const number = $("#commissionist-invoice-number").value.trim();
   const selected = state.commissionistRows.filter((row) => row.invoiceSelected && row.invoiceCandidate);
@@ -13905,7 +14037,7 @@ async function init() {
     $(selector).addEventListener("input", scheduleOperationSearch);
     $(selector).addEventListener("change", renderOperationSearch);
   });
-  $("#commissionist-load").addEventListener("click", loadCommissionistOperations);
+  $("#commissionist-load").addEventListener("click", () => refreshCommissionistOperations());
   $("#commissionist-generate").addEventListener("click", generateCommissionistMovement);
   $("#commissionist-invoice-generate").addEventListener("click", generateCommissionistInvoice);
   $("#commissionist-percent").addEventListener("input", renderCommissionistRows);
