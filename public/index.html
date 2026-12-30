@@ -2592,6 +2592,7 @@
             <button type="button" class="active" data-cash-tab="diaria">Caja diaria</button>
             <button type="button" data-cash-tab="conciliaciones">Conciliaciones efectivos</button>
             <button type="button" data-cash-tab="recibos" id="cash-internal-receipts-tab" hidden>Recibos internos</button>
+            <button type="button" data-cash-tab="gahan" id="cash-gahan-tab" hidden>Cuenta Gahan</button>
           </div>
         </div>
 
@@ -2880,6 +2881,63 @@
             </div>
           </div>
         </div>
+        <div id="cash-gahan-view" hidden>
+          <div class="panel">
+            <div class="panel-head"><h2>Cuenta Gahan</h2><span class="subtle">Cuenta interna, independiente de los productores</span></div>
+            <div class="cc-grid" id="gahan-balances"></div>
+            <details>
+              <summary>Saldo inicial al 31/12/2026</summary>
+              <form id="gahan-opening-form">
+                <div class="form-grid">
+                  <label>Comisiones A<input name="A" inputmode="decimal" placeholder="Sin definir"></label>
+                  <label>Comisiones B<input name="B" inputmode="decimal" placeholder="Sin definir"></label>
+                  <label>IVA a recuperar<input name="IVA" inputmode="decimal" placeholder="Sin definir"></label>
+                </div>
+                <div class="form-actions"><button type="submit" class="primary-button" disabled>Guardar saldo inicial</button></div>
+              </form>
+            </details>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Nuevo movimiento de Gahan</h2></div>
+            <form id="gahan-movement-form">
+              <div class="form-grid">
+                <label>Fecha<input name="fecha" type="date" min="2027-01-01" required></label>
+                <label>Tipo<select name="tipo">
+                  <option value="GASTO">Gasto pagado por Gahan</option>
+                  <option value="COMISION">Comision a favor</option>
+                  <option value="ENTREGA">Entrega recibida de Gahan</option>
+                  <option value="IVA_FACTURA">IVA de factura presentada</option>
+                  <option value="IVA_DEVUELTO">IVA devuelto por Gahan</option>
+                </select></label>
+                <label>Cuenta<select name="cuenta">
+                  <option value="A">Comisiones A</option><option value="B">Comisiones B</option><option value="IVA">IVA</option>
+                </select></label>
+                <label><span id="gahan-amount-label">Importe descontado</span><input name="importe" inputmode="decimal" required></label>
+                <label id="gahan-expense-iva">IVA a recuperar (opcional)<input name="iva" inputmode="decimal"></label>
+                <label>Proveedor / tercero<input name="tercero" maxlength="120"></label>
+                <label>Comprobante / referencia<input name="referencia" maxlength="120" required></label>
+                <label>Detalle<input name="detalle" maxlength="240" required></label>
+              </div>
+              <div class="form-actions"><button type="submit" class="primary-button" disabled>Guardar movimiento</button></div>
+            </form>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Movimientos y saldos</h2>
+              <label>Ver cuenta<select id="gahan-account-filter">
+                <option value="">Todas</option><option value="A">Comisiones A</option>
+                <option value="B">Comisiones B</option><option value="IVA">IVA</option>
+              </select></label>
+            </div>
+            <div class="table-wrap compact-table">
+              <table>
+                <thead><tr><th>Fecha</th><th>Cuenta</th><th>Movimiento</th><th>Comprobante</th><th>Entrada</th><th>Salida</th><th>Saldo de la cuenta</th><th>Accion</th></tr></thead>
+                <tbody id="gahan-movements-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <p class="form-message" id="gahan-message" role="status"></p>
+        </div>
       </section>
 
       <section id="archivo" class="view">
@@ -3117,7 +3175,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=actualizar-vistas-compartidas"></script>
+  <script src="/app.js?v=descargar-backup-cifrado"></script>
   </body>
 </html>
 

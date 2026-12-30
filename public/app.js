@@ -5,6 +5,8 @@ const state = {
   caja: { items: [], total: 0, totalHoy: 0, totalMes: 0, pendienteRecuperar: 0 },
   cajaConciliaciones: { items: [], totalRecibido: 0, totalAplicado: 0, saldo: 0, abiertas: 0 },
   recibosInternos: [],
+  cuentaGahan: null,
+  gahanBusy: false,
   documentos: [],
   fieldContracts: [],
   fieldLeases: [],
@@ -336,11 +338,16 @@ function preferredInitialView() {
 function applyUserRole(user) {
   state.usuario = user;
   $("#cash-internal-receipts-tab").hidden = user?.rol !== "ADMIN";
+  $("#cash-gahan-tab").hidden = user?.rol !== "ADMIN";
   if (user?.rol !== "ADMIN") {
     state.recibosInternos = [];
     $("#cash-internal-receipt-body").replaceChildren();
     $("#cash-internal-receipt-form").reset();
-    if (!$("#cash-internal-receipts-view").hidden) setCashTab("diaria");
+    state.cuentaGahan = null;
+    $("#gahan-opening-form").reset();
+    $("#gahan-movement-form").reset();
+    renderGahanAccount();
+    if (!$("#cash-internal-receipts-view").hidden || !$("#cash-gahan-view").hidden) setCashTab("diaria");
   }
   const readonly = user && user.rol === "CONSULTA";
   document.body.classList.toggle("readonly-mode", Boolean(readonly));
@@ -763,14 +770,17 @@ async function downloadBackup() {
     message.className = "form-message";
   }
   try {
-    const response = await fetch("/api/backup/download");
+    const response = await fetch("/api/backup/download", { cache: "no-store" });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.error || "No se pudo descargar el backup.");
+      throw new Error(payload.error || `No se pudo descargar el backup (HTTP ${response.status}).`);
     }
+    const disposition = response.headers.get("Content-Disposition");
+    if (!/^attachment\b/i.test(disposition || "")) throw new Error("El servidor no devolvio un archivo de backup.");
     if (button) button.textContent = "Descargando archivo...";
     const blob = await response.blob();
-    const filename = filenameFromDisposition(response.headers.get("Content-Disposition"), `backup-hacienda-campos-${new Date().toISOString().slice(0, 10)}.json`);
+    if (!blob.size) throw new Error("El archivo de backup llego vacio.");
+    const filename = filenameFromDisposition(disposition, `backup-hacienda-${new Date().toISOString().slice(0, 10)}.json`);
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -778,9 +788,9 @@ async function downloadBackup() {
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
     if (message) {
-      message.textContent = `Backup descargado: ${filename}`;
+      message.textContent = filename.endsWith(".enc") ? `Descarga iniciada: ${filename} (ultima copia automatica cifrada).` : `Descarga iniciada: ${filename}.`;
       message.className = "form-message ok";
     }
   } catch (error) {
@@ -1045,10 +1055,11 @@ function setCashReconciliationPayMessage(message, type = "") {
 }
 
 function setCashTab(tab) {
-  const target = tab === "recibos" && state.usuario?.rol === "ADMIN" ? "recibos" : tab === "conciliaciones" ? tab : "diaria";
+  const target = (["recibos", "gahan"].includes(tab) && state.usuario?.rol === "ADMIN") || tab === "conciliaciones" ? tab : "diaria";
   $("#cash-daily-view").hidden = target !== "diaria";
   $("#cash-reconciliation-view").hidden = target !== "conciliaciones";
   $("#cash-internal-receipts-view").hidden = target !== "recibos";
+  $("#cash-gahan-view").hidden = target !== "gahan";
   $all("[data-cash-tab]").forEach((button) => {
     button.classList.toggle("active", button.dataset.cashTab === target);
   });
@@ -1056,6 +1067,123 @@ function setCashTab(tab) {
     const date = $("#cash-internal-receipt-form").elements.fecha;
     if (!date.value) date.value = dateToInputValue(new Date());
     loadInternalReceipts().catch((error) => setInternalReceiptMessage(error.message, "error"));
+  }
+  if (target === "gahan") {
+    const form = $("#gahan-movement-form");
+    if (!form.elements.fecha.value) form.elements.fecha.value = [dateToInputValue(new Date()), "2027-01-01"].sort().at(-1);
+    syncGahanMovementForm();
+    runGahanRequest("/api/gahan/cuenta", {}, "", true);
+  }
+}
+
+const GAHAN_ACCOUNT_LABELS = { A: "Comisiones A", B: "Comisiones B", IVA: "IVA a recuperar" };
+const GAHAN_MOVEMENT_LABELS = {
+  COMISION: "Comision a favor", GASTO: "Gasto pagado por Gahan", ENTREGA: "Entrega recibida de Gahan",
+  IVA_FACTURA: "IVA de factura", IVA_DEVUELTO: "IVA devuelto"
+};
+
+function renderGahanAccount() {
+  const account = state.cuentaGahan;
+  const filter = $("#gahan-account-filter").value;
+  $("#gahan-balances").innerHTML = account ? Object.entries(GAHAN_ACCOUNT_LABELS).map(([key, label]) => {
+    const initial = account.saldosIniciales[key];
+    const balance = account.saldos[key];
+    return `<div><span>${label}</span><strong class="${amountClass(balance)}">${moneyValue(balance)}</strong>
+      <span>${initial === null ? "Provisorio: saldo inicial sin definir" : `Saldo inicial: ${moneyValue(initial)}`}</span></div>`;
+  }).join("") : "";
+  const rows = (account?.items || []).filter((row) => !filter || filter === row.cuenta);
+  $("#gahan-movements-body").innerHTML = rows.length ? rows.map((row) => `
+    <tr class="${row.anuladoEn ? "movement-cancelled" : ""}">
+      <td>${escapeHtml(formatDisplayDate(parseInputDate(row.fecha)))}</td>
+      <td>${escapeHtml(GAHAN_ACCOUNT_LABELS[row.cuenta])}</td>
+      <td><strong>${escapeHtml(GAHAN_MOVEMENT_LABELS[row.tipo])}</strong><small>${escapeHtml(row.detalle)}</small></td>
+      <td>${escapeHtml(row.referencia)}${row.tercero ? `<small>${escapeHtml(row.tercero)}</small>` : ""}</td>
+      <td class="amount">${row.importe > 0 ? moneyValue(row.importe) : "-"}</td>
+      <td class="amount">${row.importe < 0 ? moneyValue(-row.importe) : "-"}</td>
+      <td class="amount ${amountClass(row.saldo)}">${row.anuladoEn ? "-" : moneyValue(row.saldo)}</td>
+      <td>${row.anuladoEn ? "Anulado" : `<button type="button" class="small-button danger-button" data-gahan-void="${escapeHtml(row.id)}">Anular</button>`}</td>
+    </tr>`).join("") : '<tr><td colspan="8">Sin movimientos para esta cuenta.</td></tr>';
+}
+
+function syncGahanMovementForm() {
+  const fields = $("#gahan-movement-form").elements;
+  const isIva = fields.tipo.value.startsWith("IVA_");
+  const isExpense = fields.tipo.value === "GASTO";
+  if (isIva) fields.cuenta.value = "IVA";
+  else if (fields.cuenta.value === "IVA") fields.cuenta.value = "A";
+  fields.cuenta.disabled = isIva;
+  fields.cuenta.querySelector('[value="IVA"]').disabled = !isIva;
+  fields.iva.disabled = !isExpense;
+  $("#gahan-expense-iva").hidden = !isExpense;
+  $("#gahan-amount-label").textContent = isExpense ? "Importe descontado de A o B" : "Importe";
+}
+
+function gahanInputAmount(input) {
+  const value = input.value.trim().replace(/^-\s*\$/, "$ -");
+  if (!value) return null;
+  if (!/^\$?\s*-?(?:\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)$/.test(value)) {
+    throw new Error("Ingrese un importe valido, con hasta dos decimales.");
+  }
+  return parseMoneyInput(value.startsWith("$") ? value : `$ ${value}`);
+}
+
+function setGahanMessage(message, type = "") {
+  const node = $("#gahan-message");
+  node.textContent = message;
+  node.className = `form-message ${type}`.trim();
+}
+
+async function runGahanRequest(path, options, successMessage, updateOpening = false) {
+  if (state.gahanBusy || state.usuario?.rol !== "ADMIN") return false;
+  const opening = $("#gahan-opening-form");
+  const buttons = $all("#cash-gahan-view button");
+  state.gahanBusy = true;
+  buttons.forEach((button) => { button.disabled = true; });
+  setGahanMessage(options.method ? "Guardando..." : "Leyendo cuenta Gahan...");
+  try {
+    const account = await fetchJson(path, { cache: "no-store", ...options });
+    if (state.usuario?.rol !== "ADMIN") return false;
+    state.cuentaGahan = account;
+    if (updateOpening) Object.entries(account.saldosIniciales).forEach(([key, value]) => {
+      opening.elements[key].value = value === null ? "" : moneyValue(value);
+    });
+    renderGahanAccount();
+    setGahanMessage(successMessage, successMessage ? "ok" : "");
+    return true;
+  } catch (error) {
+    if (state.usuario?.rol === "ADMIN") setGahanMessage(error.message, "error");
+    return false;
+  } finally {
+    state.gahanBusy = false;
+    $all("#cash-gahan-view button").forEach((button) => { button.disabled = !state.cuentaGahan; });
+  }
+}
+
+async function saveGahanOpening(event) {
+  event.preventDefault();
+  const fields = event.currentTarget.elements;
+  try {
+    const payload = Object.fromEntries(Object.keys(GAHAN_ACCOUNT_LABELS).map((key) => [key, gahanInputAmount(fields[key])]));
+    await runGahanRequest("/api/gahan/saldo-inicial", { method: "PUT", body: JSON.stringify(payload) }, "Saldo inicial actualizado.", true);
+  } catch (error) {
+    setGahanMessage(error.message, "error");
+  }
+}
+
+async function saveGahanMovement(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const fields = form.elements;
+  try {
+    const payload = { ...Object.fromEntries(new FormData(form)), cuenta: fields.cuenta.value,
+      importe: gahanInputAmount(fields.importe), iva: fields.iva.disabled ? null : gahanInputAmount(fields.iva) };
+    if (await runGahanRequest("/api/gahan/movimientos", { method: "POST", body: JSON.stringify(payload) }, "Movimiento registrado.")) {
+      form.reset();
+      for (const key of ["fecha", "tipo", "cuenta"]) fields[key].value = payload[key];
+      syncGahanMovementForm();
+    }
+  } catch (error) {
+    setGahanMessage(error.message, "error");
   }
 }
 
@@ -14175,6 +14303,16 @@ async function init() {
   });
   $("#cash-internal-receipt-search").addEventListener("input", renderInternalReceipts);
   $("#cash-internal-receipt-body").addEventListener("click", handleInternalReceiptsClick);
+  $("#gahan-opening-form").addEventListener("submit", saveGahanOpening);
+  $("#gahan-movement-form").addEventListener("submit", saveGahanMovement);
+  $("#gahan-movement-form").elements.tipo.addEventListener("change", syncGahanMovementForm);
+  $("#gahan-account-filter").addEventListener("change", renderGahanAccount);
+  $("#gahan-movements-body").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-gahan-void]");
+    if (button && window.confirm("Se anulara este movimiento y su IVA asociado, si corresponde. Continuar?")) {
+      runGahanRequest(`/api/gahan/movimientos/${encodeURIComponent(button.dataset.gahanVoid)}/anular`, { method: "POST" }, "Movimiento anulado.");
+    }
+  });
   $("#cash-rec-form").addEventListener("submit", saveCashReconciliation);
   $("#cash-rec-clear").addEventListener("click", resetCashReconciliationForm);
   $("#cash-rec-amount").addEventListener("focus", (event) => unformatMoneyInput(event.target));
