@@ -218,6 +218,45 @@ function parseDecimal(value) {
   return parseMoney(value);
 }
 
+const GAHAN_ACCOUNTS = ["A", "B", "IVA"];
+const GAHAN_ENTRY_TYPES = ["COMISION", "GASTO", "ENTREGA", "IVA_FACTURA", "IVA_DEVUELTO"];
+
+function gahanCents(value, { signed = false } = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw Object.assign(new Error("Ingrese un importe valido, con hasta dos decimales."), { statusCode: 400 });
+  }
+  const cents = Math.sign(value) * Math.round(Math.abs(value) * 100);
+  if (!Number.isSafeInteger(cents)
+    || Math.abs(cents) > 1e12 || (!signed && cents <= 0)
+    || Math.abs(value - cents / 100) > 1e-8) {
+    throw Object.assign(new Error("Ingrese un importe valido, con hasta dos decimales."), { statusCode: 400 });
+  }
+  return cents || 0;
+}
+
+function gahanAccountSummary(account = {}) {
+  const initial = Object.fromEntries(GAHAN_ACCOUNTS.map((key) => [key, account.saldosIniciales?.[key] ?? null]));
+  const balances = Object.fromEntries(GAHAN_ACCOUNTS.map((key) => [key, initial[key] ?? 0]));
+  const items = [];
+  const movements = [...asArray(account.movimientos)].sort((a, b) => a.fecha.localeCompare(b.fecha));
+  for (const movement of movements) {
+    const { cuenta, tipo, centavos, ivaCentavos, anuladoEn } = movement;
+    const entries = [[cuenta, ["COMISION", "IVA_FACTURA"].includes(tipo) ? centavos : -centavos]];
+    if (ivaCentavos) entries.push(["IVA", ivaCentavos]);
+    for (const [key, delta] of entries) {
+      if (!anuladoEn) balances[key] += delta;
+      items.push({ ...movement, cuenta: key, tipo: key === "IVA" && tipo === "GASTO" ? "IVA_FACTURA" : tipo,
+        importe: delta / 100, saldo: balances[key] / 100 });
+    }
+  }
+  return {
+    fechaCierre: "2026-12-31",
+    saldosIniciales: Object.fromEntries(GAHAN_ACCOUNTS.map((key) => [key, initial[key] === null ? null : initial[key] / 100])),
+    saldos: Object.fromEntries(GAHAN_ACCOUNTS.map((key) => [key, balances[key] / 100])),
+    items: items.reverse()
+  };
+}
+
 function normalizeFrigorificoEfectivoSinIva(value, expectedWithoutIva, frigo) {
   const parsed = parseMoney(value);
   if (!frigo || !parsed) return parsed;
@@ -1810,6 +1849,7 @@ class BackupDataSource {
       cajaDiaria: asArray(backup.cajaDiaria),
       cajaConciliaciones: asArray(backup.cajaConciliaciones),
       recibosInternos: asArray(backup.recibosInternos),
+      ...(backup.cuentaGahan ? { cuentaGahan: backup.cuentaGahan } : {}),
       fieldContracts: asArray(backup.fieldContracts),
       fieldLeases: asArray(backup.fieldLeases),
       fieldCretalBills: asArray(backup.fieldCretalBills),
@@ -3316,6 +3356,65 @@ class BackupDataSource {
     return data.fieldCretalBills;
   }
 
+  async getCuentaGahan() {
+    return gahanAccountSummary(this.readData().cuentaGahan);
+  }
+
+  async saveSaldoInicialGahan(input, usuario) {
+    const data = this.readData();
+    const account = data.cuentaGahan ||= {};
+    const saldos = {};
+    for (const key of GAHAN_ACCOUNTS) {
+      saldos[key] = input[key] === null ? null : gahanCents(input[key], { signed: true });
+    }
+    account.saldosIniciales = saldos;
+    account.historialSaldosIniciales = [...asArray(account.historialSaldosIniciales), { ...saldos, usuario, creadoEn: new Date().toISOString() }];
+    this.saveData(data);
+    return gahanAccountSummary(account);
+  }
+
+  async saveMovimientoGahan(input, usuario) {
+    const { tipo, cuenta, fecha } = input;
+    const referencia = normalizeText(input.referencia);
+    const detalle = normalizeText(input.detalle);
+    const tercero = normalizeText(input.tercero);
+    const ivaCentavos = input.iva == null || input.iva === 0 ? 0 : gahanCents(input.iva);
+    const centavos = gahanCents(input.importe);
+    const isIva = tipo === "IVA_FACTURA" || tipo === "IVA_DEVUELTO";
+    if (!GAHAN_ENTRY_TYPES.includes(tipo) || !(isIva ? cuenta === "IVA" : ["A", "B"].includes(cuenta))
+      || typeof fecha !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)
+      || fecha < "2027-01-01" || formatDateLocal(parseDateLoose(fecha)) !== formatDateForDisplay(fecha)
+      || !referencia || referencia.length > 120 || !detalle || detalle.length > 240 || tercero.length > 120
+      || ((ivaCentavos || tipo === "IVA_FACTURA") && !tercero) || (ivaCentavos && tipo !== "GASTO")) {
+      throw Object.assign(new Error("Revise fecha, cuenta, detalle, comprobante y proveedor de la factura con IVA."), { statusCode: 400 });
+    }
+    const data = this.readData();
+    const account = data.cuentaGahan ||= {};
+    const rows = asArray(account.movimientos);
+    if ((ivaCentavos || tipo === "IVA_FACTURA") && rows.some((row) => !row.anuladoEn
+      && (row.ivaCentavos || row.tipo === "IVA_FACTURA")
+      && normalizeKey(row.referencia) === normalizeKey(referencia) && normalizeKey(row.tercero) === normalizeKey(tercero))) {
+      throw Object.assign(new Error("El IVA de ese comprobante ya esta registrado para el proveedor."), { statusCode: 409 });
+    }
+    account.movimientos = [...rows, { id: crypto.randomUUID(), tipo, cuenta, fecha, referencia, detalle, tercero,
+      centavos, ivaCentavos, usuario, creadoEn: new Date().toISOString() }];
+    this.saveData(data);
+    return gahanAccountSummary(account);
+  }
+
+  async anularMovimientoGahan(id, usuario) {
+    const data = this.readData();
+    const account = data.cuentaGahan;
+    const row = asArray(account?.movimientos).find((item) => item.id === id);
+    if (!row) throw Object.assign(new Error("No se encontro el movimiento de Gahan."), { statusCode: 404 });
+    if (!row.anuladoEn) {
+      row.anuladoEn = new Date().toISOString();
+      row.anuladoPor = usuario;
+      this.saveData(data);
+    }
+    return gahanAccountSummary(account);
+  }
+
   async getRecibosInternos() {
     return { items: asArray(this.readData().recibosInternos) };
   }
@@ -4366,6 +4465,10 @@ class PostgresJsonDataSource extends BackupDataSource {
   async saveFieldLease(input) { return this.withRemoteData(() => super.saveFieldLease(input), true); }
   async deleteFieldLease(itemId) { return this.withRemoteData(() => super.deleteFieldLease(itemId), true); }
   async getCajaDiaria() { return this.withRemoteData(() => super.getCajaDiaria()); }
+  async getCuentaGahan() { return this.withRemoteData(() => super.getCuentaGahan()); }
+  async saveSaldoInicialGahan(input, usuario) { return this.withRemoteData(() => super.saveSaldoInicialGahan(input, usuario), true); }
+  async saveMovimientoGahan(input, usuario) { return this.withRemoteData(() => super.saveMovimientoGahan(input, usuario), true); }
+  async anularMovimientoGahan(id, usuario) { return this.withRemoteData(() => super.anularMovimientoGahan(id, usuario), true); }
   async getRecibosInternos() { return this.withRemoteData(() => super.getRecibosInternos()); }
   async saveReciboInterno(input) { return this.withRemoteData(() => super.saveReciboInterno(input), true); }
   async anularReciboInterno(id) { return this.withRemoteData(() => super.anularReciboInterno(id), true); }

@@ -135,11 +135,12 @@ function sendJsonDownload(res, filename, payload) {
   res.end(body);
 }
 
-function sendBinaryDownload(res, filename, mimeType, content) {
+function sendBinaryDownload(res, filename, mimeType, content, { attachment = false } = {}) {
   res.writeHead(200, {
     ...securityHeaders(),
     "Content-Type": mimeType || "application/octet-stream",
-    "Content-Disposition": `inline; filename="${String(filename || "documento.pdf").replace(/"/g, "")}"`,
+    "Content-Disposition": `${attachment ? "attachment" : "inline"}; filename="${String(filename || "documento.pdf").replace(/"/g, "")}"`,
+    ...(attachment ? { "Cache-Control": "no-store" } : {}),
     "Content-Length": Buffer.byteLength(content)
   });
   res.end(content);
@@ -552,7 +553,15 @@ async function handleApi(req, res) {
       return;
     }
     if (IS_PRODUCTION && !BACKUP_DOWNLOAD_ENABLED) {
-      sendJson(res, 403, { error: "La descarga de backups completos esta deshabilitada por seguridad." });
+      try {
+        const { filename, content } = await backupAutomation.downloadLatestEncrypted();
+        await auditSecurityEvent("BACKUP_CIFRADO_DESCARGADO", session, req, { archivo: filename });
+        sendBinaryDownload(res, filename, "application/octet-stream", content, { attachment: true });
+      } catch (error) {
+        if (error.statusCode && error.statusCode < 500) throw error;
+        console.error("BACKUP_CIFRADO_DESCARGA_ERROR", error.message);
+        sendJson(res, 503, { error: "No se pudo leer la copia cifrada del almacenamiento. Intente de nuevo en unos minutos." });
+      }
       return;
     }
     const stamp = new Date().toISOString().slice(0, 10);
@@ -854,6 +863,31 @@ async function handleApi(req, res) {
     const item = await dataSource.saveCommissionCreditNote(decodeURIComponent(commissionCreditNoteMatch[1]), body);
     sendJson(res, 201, { item });
     return;
+  }
+
+  const anularGahanMatch = parsed.pathname.match(/^\/api\/gahan\/movimientos\/([^/]+)\/anular$/);
+  if (parsed.pathname.startsWith("/api/gahan/")) {
+    if (session.rol !== "ADMIN") {
+      sendJson(res, 403, { error: "Solo un usuario administrador puede acceder a la cuenta Gahan." });
+      return;
+    }
+    const usuario = session.email || session.nombre;
+    if (parsed.pathname === "/api/gahan/cuenta" && req.method === "GET") {
+      sendJson(res, 200, await dataSource.getCuentaGahan());
+      return;
+    }
+    if (parsed.pathname === "/api/gahan/saldo-inicial" && req.method === "PUT") {
+      sendJson(res, 200, await dataSource.saveSaldoInicialGahan(await readBody(req), usuario));
+      return;
+    }
+    if (parsed.pathname === "/api/gahan/movimientos" && req.method === "POST") {
+      sendJson(res, 201, await dataSource.saveMovimientoGahan(await readBody(req), usuario));
+      return;
+    }
+    if (anularGahanMatch && req.method === "POST") {
+      sendJson(res, 200, await dataSource.anularMovimientoGahan(decodeURIComponent(anularGahanMatch[1]), usuario));
+      return;
+    }
   }
 
   const anularReciboInternoMatch = parsed.pathname.match(/^\/api\/recibos-internos\/([^/]+)\/anular$/);

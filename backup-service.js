@@ -118,6 +118,32 @@ function createBackupAutomation({ dataSource, storageConfig, auditEvent = async 
     return Buffer.from(await response.arrayBuffer());
   }
 
+  async function downloadLatestEncrypted() {
+    if (!enabled) {
+      throw Object.assign(new Error("El backup automatico cifrado no esta activado."), { statusCode: 409 });
+    }
+    const cfg = config();
+    const latest = (await listObjects(cfg, "automaticos"))
+      .map((item) => item.storagePath)
+      .filter((name) => /^automaticos\/backup-hacienda-\d{4}-\d{2}-\d{2}\.json\.enc$/.test(name))
+      .sort().at(-1);
+    if (!latest) {
+      throw Object.assign(new Error("Todavia no hay un backup automatico cifrado para descargar."), { statusCode: 404 });
+    }
+    const content = await downloadObject(cfg, latest);
+    let envelope;
+    try {
+      envelope = JSON.parse(content.toString("utf8"));
+    } catch {
+      envelope = null;
+    }
+    if (envelope?.format !== "hacienda-encrypted-backup-v1" || envelope.algorithm !== "aes-256-gcm"
+      || !envelope.iv || !envelope.tag || typeof envelope.data !== "string" || !envelope.data) {
+      throw new Error("El backup guardado no tiene el formato cifrado esperado.");
+    }
+    return { filename: path.posix.basename(latest), content };
+  }
+
   async function deleteObjects(cfg, storagePaths) {
     if (!storagePaths.length) return;
     const response = await fetchImpl(`${cfg.url}/storage/v1/object/${encodeURIComponent(cfg.bucket)}`, {
@@ -274,7 +300,7 @@ function createBackupAutomation({ dataSource, storageConfig, auditEvent = async 
     scheduleNext(initialDelayMs);
   }
 
-  return { runNow, start, status };
+  return { runNow, start, status, downloadLatestEncrypted };
 }
 
 module.exports = { createBackupAutomation, validateSnapshot };
