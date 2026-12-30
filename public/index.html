@@ -2384,6 +2384,7 @@
             <div id="cc-consignee-receivable-card" hidden><span>A recibir de la consignataria</span><strong id="cc-consignee-receivable-total">$ 0,00</strong></div>
             <div><span>Movimientos</span><strong id="cc-selected-count">0</strong></div>
           </div>
+          <div id="cc-net-to-pay-summary" class="cc-summary-strip" aria-label="Neto a pagar" hidden></div>
           <div class="cc-subpanel" id="cc-overpayment-panel" hidden>
             <div class="panel-head">
               <div>
@@ -2580,6 +2581,7 @@
           <div class="segmented">
             <button type="button" class="active" data-cash-tab="diaria">Caja diaria</button>
             <button type="button" data-cash-tab="conciliaciones">Conciliaciones efectivos</button>
+            <button type="button" data-cash-tab="recibos" id="cash-internal-receipts-tab" hidden>Recibos internos</button>
           </div>
         </div>
 
@@ -2840,6 +2842,34 @@
             </div>
           </div>
         </div>
+        <div id="cash-internal-receipts-view" hidden>
+          <div class="panel">
+            <div class="panel-head"><h2>Nuevo recibo interno</h2><span class="subtle">Sin imputación en Caja ni en Cuenta Corriente</span></div>
+            <form id="cash-internal-receipt-form">
+              <div class="form-grid">
+                <label>Fecha<input name="fecha" type="date" required></label>
+                <label>Recibe<input name="destinatario" maxlength="160" required></label>
+                <label>Por orden de<input name="porOrdenDe" list="cc-client-list" maxlength="160"></label>
+                <label>Importe en pesos<input name="importe" inputmode="decimal" required></label>
+                <label>Medio de pago<select name="medio"><option>Efectivo</option><option>Transferencia</option><option>E-cheq</option><option>Cheque</option><option>Otro</option></select></label>
+                <label class="wide-field">Concepto para el recibo<textarea name="concepto" rows="2" maxlength="500" required></textarea></label>
+                <label class="wide-field">Nota interna (no se imprime)<textarea name="notaInterna" rows="2" maxlength="1000"></textarea></label>
+              </div>
+              <div class="form-actions"><button type="submit" class="primary-button">Guardar y abrir PDF</button></div>
+            </form>
+            <p class="form-message" id="cash-internal-receipt-message" role="status"></p>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Recibos emitidos</h2>
+              <label>Buscar recibo<input id="cash-internal-receipt-search" autocomplete="off" placeholder="Número, persona o cliente"></label>
+            </div>
+            <div class="table-wrap compact-table">
+              <table><thead><tr><th>Recibo</th><th>Fecha</th><th>Recibe</th><th>Por orden de</th><th>Importe</th><th>Estado</th><th>Acciones</th></tr></thead>
+                <tbody id="cash-internal-receipt-body"></tbody></table>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="archivo" class="view">
@@ -3075,7 +3105,7 @@
       <div class="form-actions"><button type="submit" class="primary-button">Registrar rectificación</button></div>
     </form>
   </dialog>
-  <script src="/app.js?v=aplicar-saldo-a-favor-en-cobros"></script>
+  <script src="/app.js?v=recibos-internos-de-pago"></script>
   </body>
 </html>
 

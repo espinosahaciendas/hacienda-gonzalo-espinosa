@@ -4,6 +4,7 @@ const state = {
   cuenta: null,
   caja: { items: [], total: 0, totalHoy: 0, totalMes: 0, pendienteRecuperar: 0 },
   cajaConciliaciones: { items: [], totalRecibido: 0, totalAplicado: 0, saldo: 0, abiertas: 0 },
+  recibosInternos: [],
   documentos: [],
   fieldContracts: [],
   fieldLeases: [],
@@ -243,6 +244,13 @@ function preferredInitialView() {
 
 function applyUserRole(user) {
   state.usuario = user;
+  $("#cash-internal-receipts-tab").hidden = user?.rol !== "ADMIN";
+  if (user?.rol !== "ADMIN") {
+    state.recibosInternos = [];
+    $("#cash-internal-receipt-body").replaceChildren();
+    $("#cash-internal-receipt-form").reset();
+    if (!$("#cash-internal-receipts-view").hidden) setCashTab("diaria");
+  }
   const readonly = user && user.rol === "CONSULTA";
   document.body.classList.toggle("readonly-mode", Boolean(readonly));
   const restricted = [
@@ -938,12 +946,143 @@ function setCashReconciliationPayMessage(message, type = "") {
 }
 
 function setCashTab(tab) {
-  const isDaily = tab !== "conciliaciones";
-  $("#cash-daily-view").hidden = !isDaily;
-  $("#cash-reconciliation-view").hidden = isDaily;
+  const target = tab === "recibos" && state.usuario?.rol === "ADMIN" ? "recibos" : tab === "conciliaciones" ? tab : "diaria";
+  $("#cash-daily-view").hidden = target !== "diaria";
+  $("#cash-reconciliation-view").hidden = target !== "conciliaciones";
+  $("#cash-internal-receipts-view").hidden = target !== "recibos";
   $all("[data-cash-tab]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.cashTab === (isDaily ? "diaria" : "conciliaciones"));
+    button.classList.toggle("active", button.dataset.cashTab === target);
   });
+  if (target === "recibos") {
+    const date = $("#cash-internal-receipt-form").elements.fecha;
+    if (!date.value) date.value = dateToInputValue(new Date());
+    loadInternalReceipts().catch((error) => setInternalReceiptMessage(error.message, "error"));
+  }
+}
+
+function setInternalReceiptMessage(text, type = "") {
+  const node = $("#cash-internal-receipt-message");
+  node.className = `form-message ${type}`.trim();
+  node.textContent = text;
+}
+
+function renderInternalReceipts() {
+  const words = normalizeSearch($("#cash-internal-receipt-search").value).split(" ").filter(Boolean);
+  const rows = state.recibosInternos.filter((row) => {
+    const text = normalizeSearch([row.id, row.fecha, row.destinatario, row.porOrdenDe, row.concepto].join(" "));
+    return words.every((word) => text.includes(word));
+  });
+  $("#cash-internal-receipt-body").innerHTML = rows.map((row) => `<tr>
+    <td><strong>${escapeHtml(row.id)}</strong></td><td>${escapeHtml(row.fecha)}</td><td>${escapeHtml(row.destinatario)}</td>
+    <td>${escapeHtml(row.porOrdenDe || "-")}</td><td class="amount">${moneyValue(row.importe)}</td>
+    <td>${row.anuladoEn ? "Anulado" : "Vigente"}</td>
+    <td><button type="button" class="small-button" data-internal-receipt-print="${escapeHtml(row.id)}">PDF</button>
+      ${row.anuladoEn ? "" : `<button type="button" class="small-button danger-button" data-internal-receipt-void="${escapeHtml(row.id)}">Anular</button>`}</td></tr>
+    ${row.notaInterna ? `<tr class="cc-detail-row"><td colspan="7"><details><summary>Nota interna</summary>
+      <p>${escapeHtml(row.notaInterna)}</p></details></td></tr>` : ""}
+  `).join("") || '<tr><td colspan="7">Sin recibos para esta busqueda.</td></tr>';
+}
+
+let internalReceiptLoadVersion = 0;
+async function loadInternalReceipts() {
+  const version = ++internalReceiptLoadVersion;
+  const { items } = await fetchJson("/api/recibos-internos", { cache: "no-store" });
+  if (version !== internalReceiptLoadVersion || state.usuario?.rol !== "ADMIN") return;
+  state.recibosInternos = items || [];
+  renderInternalReceipts();
+}
+
+function internalReceiptPrintHtml(row, logoUrl) {
+  const title = `Recibo interno ${row.id}`;
+  return `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+  <style>
+    @page{size:A4;margin:18mm}
+    body{font:14px Arial,sans-serif;color:#173632;max-width:740px;margin:24px auto;padding:0 14px}
+    header{display:flex;align-items:center;gap:16px;padding-bottom:16px;border-bottom:2px solid #173632}
+    img{width:64px;height:64px;object-fit:contain;background:#173632;padding:6px}
+    h1{margin:0 0 6px;font-size:24px}p{margin:9px 0;line-height:1.4}
+    dl{margin:18px 0;display:grid;grid-template-columns:140px 1fr;gap:10px}
+    dt{font-weight:bold}dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+    .total{background:#edf5f1;padding:14px;font-size:18px}.void{color:#9b1c1c;font-weight:bold}
+    .signature{width:55%;margin-top:62px;border-top:1px solid #173632;padding-top:8px}
+    button{margin-top:20px;padding:8px 12px}@media print{body{margin:0;padding:0}button{display:none}}
+  </style></head><body>
+  <header><img src="${escapeHtml(logoUrl)}" alt=""><div><h1>Recibo de entrega de dinero</h1>
+    <strong>${escapeHtml(row.id)}</strong><p>Gonzalo Espinosa - Hacienda y Liquidaciones</p></div></header>
+  ${row.anuladoEn ? '<p class="void">RECIBO ANULADO</p>' : ""}
+  <dl><dt>Fecha</dt><dd>${escapeHtml(row.fecha)}</dd><dt>Recibe</dt><dd>${escapeHtml(row.destinatario)}</dd>
+    ${row.porOrdenDe ? `<dt>Por orden de</dt><dd>${escapeHtml(row.porOrdenDe)}</dd>` : ""}
+    <dt>Medio de pago</dt><dd>${escapeHtml(row.medio)}</dd><dt>Concepto</dt><dd>${escapeHtml(row.concepto)}</dd></dl>
+  <p class="total"><strong>Importe recibido: ${moneyValue(row.importe)}</strong></p>
+  ${row.anuladoEn ? "" : '<p>Recibí el importe indicado.</p><p class="signature">Firma y aclaración de quien recibe</p>'}
+  <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`;
+}
+
+function printInternalReceipt(row, popup = window.open("", "_blank", "width=900,height=760")) {
+  if (!popup) return false;
+  popup.document.write(internalReceiptPrintHtml(row, `${window.location.origin}/logo-espinosa-blanco.png`));
+  finishPrintPopup(popup);
+  return true;
+}
+
+async function saveInternalReceipt(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const data = Object.fromEntries(new FormData(form));
+  data.importe = parseMoneyInput(data.importe);
+  if (!data.destinatario.trim() || !data.concepto.trim() || data.importe <= 0) {
+    setInternalReceiptMessage("Complete quien recibe, el importe y el concepto.", "error");
+    return;
+  }
+  const popup = window.open("", "_blank", "width=900,height=760");
+  button.disabled = true;
+  setInternalReceiptMessage("Guardando recibo...");
+  try {
+    const { item } = await fetchJson("/api/recibos-internos", { method: "POST", body: JSON.stringify(data) });
+    ++internalReceiptLoadVersion;
+    state.recibosInternos = [item, ...state.recibosInternos.filter((row) => row.id !== item.id)];
+    renderInternalReceipts();
+    form.reset();
+    form.elements.fecha.value = data.fecha;
+    let opened = false;
+    try {
+      if (popup && !popup.closed) opened = printInternalReceipt(item, popup);
+    } catch {
+      popup?.close();
+    }
+    setInternalReceiptMessage(`Recibo ${item.id} guardado.${opened ? "" : " Abra el PDF desde Recibos emitidos."}`, "ok");
+  } catch (error) {
+    popup?.close();
+    setInternalReceiptMessage(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function handleInternalReceiptsClick(event) {
+  const print = event.target.closest("[data-internal-receipt-print]");
+  const voidButton = event.target.closest("[data-internal-receipt-void]");
+  const row = state.recibosInternos.find((item) => item.id === (print?.dataset.internalReceiptPrint || voidButton?.dataset.internalReceiptVoid));
+  if (!row) return;
+  if (print) {
+    if (!printInternalReceipt(row)) setInternalReceiptMessage("El navegador bloqueo la ventana del PDF.", "error");
+    return;
+  }
+  if (voidButton.disabled || !window.confirm(`¿Anular el recibo interno ${row.id}? No modifica saldos.`)) return;
+  voidButton.disabled = true;
+  try {
+    const { item } = await fetchJson(`/api/recibos-internos/${encodeURIComponent(row.id)}/anular`, { method: "POST" });
+    ++internalReceiptLoadVersion;
+    state.recibosInternos = state.recibosInternos.map((receipt) => receipt.id === row.id ? item : receipt);
+    renderInternalReceipts();
+    setInternalReceiptMessage(`Recibo ${row.id} anulado.`, "ok");
+  } catch (error) {
+    setInternalReceiptMessage(error.message, "error");
+  } finally {
+    voidButton.disabled = false;
+  }
 }
 
 function setCurrentAccountTab(tab) {
@@ -6797,6 +6936,34 @@ function currentAccountAdvanceAvailable(payment) {
   return Number(payment.saldoFavorDisponible ?? payment.saldoFavor ?? 0);
 }
 
+function currentAccountNetToPay(rows, payments, { viewMode, exactClient, associatedAccountFilter, originTypeFilter }) {
+  if (viewMode !== "CLIENTE" || !exactClient) return null;
+  const due = rows.filter((row) => !row.paymentId && row.estado !== "ANULADO" && row.estado !== "IMPUTADO"
+    && normalizeSearch(row.cliente) === exactClient && signedPendingAmount(row) > 0);
+  const advances = currentAccountOverpaymentRows(payments, {
+    viewMode, exactClient, words: [exactClient], associatedAccountFilter, originTypeFilter
+  });
+  if (!advances.length) return null;
+  const usable = advances.filter((receipt) => {
+    const account = normalizeSearch(receipt.cuentaAsociada);
+    const origin = normalizeSearch(receipt.tipoOrigen);
+    // A credit assigned to a specific account or origin must not offset a different business.
+    if (!due.length) return (!account || account === associatedAccountFilter) && (!origin || origin === originTypeFilter);
+    return due.every((row) => (!account || account === normalizeSearch(row.cuentaAsociada))
+      && (!origin || origin === normalizeSearch(row.tipoOrigen)));
+  });
+  const gross = due.reduce((sum, row) => sum + Math.round(signedPendingAmount(row) * 100), 0);
+  const credit = usable.reduce((sum, row) => sum + Math.round(currentAccountAdvanceAvailable(row) * 100), 0);
+  return { gross: gross / 100, credit: credit / 100, net: Math.max(0, gross - credit) / 100 };
+}
+
+function currentAccountNetToPayHtml(summary) {
+  if (!summary) return "";
+  return `<div><span>Pendiente bruto a pagar</span><strong>${moneyValue(summary.gross)}</strong></div>
+    <div><span>Saldo a favor aplicable</span><strong>${moneyValue(summary.credit)}</strong></div>
+    <div class="net-card"><span>Neto a pagar</span><strong>${moneyValue(summary.net)}</strong></div>`;
+}
+
 function renderCurrentAccountOverpayments(filters) {
   const rows = currentAccountOverpaymentRows(state.cuenta.pagos || [], filters);
   $("#cc-overpayment-panel").hidden = !rows.length;
@@ -6876,11 +7043,16 @@ function renderCuentaCorriente() {
       : "Saldo";
   $("#cc-selected-balance").textContent = moneyValue(balance);
   $("#cc-selected-balance").className = amountClass(balance);
-  $("#cc-selected-balance").parentElement.hidden = conceptFilter === "COBRO_CONSIGNATARIA";
   $("#cc-consignee-receivable-card").hidden = viewMode !== "CONSIGNATARIA" || conceptFilter === "COMISION";
   $("#cc-consignee-receivable-total").textContent = moneyValue(consigneeBuyerReceivableTotal(movements));
   $("#cc-selected-count").textContent = movements.length;
-  renderCurrentAccountOverpayments({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
+  const accountScope = { viewMode, words, exactClient, associatedAccountFilter, originTypeFilter };
+  renderCurrentAccountOverpayments(accountScope);
+  const netToPay = currentAccountNetToPay(movements, state.cuenta.pagos || [], accountScope);
+  $("#cc-selected-balance").parentElement.hidden = conceptFilter === "COBRO_CONSIGNATARIA" || Boolean(netToPay);
+  const netSummary = $("#cc-net-to-pay-summary");
+  netSummary.hidden = !netToPay;
+  netSummary.innerHTML = currentAccountNetToPayHtml(netToPay);
   renderAssociatedAccountBalances({ viewMode, words, exactClient, associatedAccountFilter, originTypeFilter });
   renderClientFundsSummary(viewMode === "CLIENTE" ? exactClient : "");
   const commissionRows = commissionSplitSummary(movements, viewMode);
@@ -6989,6 +7161,7 @@ function renderCuentaCorriente() {
   const shownDue = due.slice(0, 80);
   state.currentAccountExport = {
     movements, due, allMovements, payments: state.cuenta.pagos || [], viewMode, operationsLayout, words, selectedClient, balance, conceptFilter, dueStatus,
+    netToPay, accountScope,
     operationRange: { from: dateFrom, to: dateTo },
     dueRange: duePanelRange
   };
@@ -8582,7 +8755,17 @@ function currentAccountReportStyles() {
 
 function currentAccountImputationsByMovement() {
   const result = new Map();
-  (state.cuenta.pagos || []).filter((payment) => !payment.anulado).forEach((payment) => {
+  const payments = (state.cuenta.pagos || []).filter((payment) => !payment.anulado);
+  const byId = new Map(payments.map((payment) => [payment.id, payment]));
+  payments.forEach((payment) => {
+    const advances = [];
+    if (payment.tipo === "COBRO" && Number(payment.saldoFavor) > 0) {
+      advances.push({ id: payment.id, original: Number(payment.saldoFavor), available: currentAccountAdvanceAvailable(payment) });
+    }
+    for (const use of payment.aplicacionesSaldoFavor || []) {
+      const source = byId.get(use.reciboOrigen);
+      if (source) advances.push({ id: source.id, used: Number(use.importe), available: currentAccountAdvanceAvailable(source) });
+    }
     (payment.imputaciones || []).forEach((imputation) => {
       const key = String(imputation.movementId || "");
       if (!key) return;
@@ -8593,7 +8776,8 @@ function currentAccountImputationsByMovement() {
         fecha: payment.fecha,
         tipo: payment.tipo,
         medio: payment.medio,
-        referencia: payment.referencia
+        referencia: payment.referencia,
+        advances
       });
     });
   });
@@ -8876,7 +9060,7 @@ function currentAccountBusinessPrintHtml(groups) {
   </section>${sections}`;
 }
 
-function printCurrentAccountBusinessReport(rows, all, clientWords) {
+function printCurrentAccountBusinessReport(rows, all, clientWords, filters) {
   const groups = currentAccountBusinessGroups(rows, all, state.cuenta.pagos || [], clientWords);
   if (new Set(groups.map((group) => normalizeAccountName(group.cliente))).size > 1) {
     window.alert("Ingrese el nombre completo del cliente para no mezclar cuentas en el PDF.");
@@ -8887,6 +9071,7 @@ function printCurrentAccountBusinessReport(rows, all, clientWords) {
   const client = $("#cc-client-search").value.trim();
   const keyword = $("#cc-keyword-filter")?.value.trim();
   const title = safePdfTitle("Estado_por_operacion", client, keyword);
+  const netToPay = currentAccountReportNetToPay(groups.flatMap((group) => group.installments), filters);
   popup.document.write(`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
     <style>${currentAccountReportStyles()}
       body{font-size:11px}header img{width:52px;height:52px}header{padding-bottom:6px}h1{font-size:18px}h2{font-size:13px;margin-top:10px}
@@ -8895,7 +9080,8 @@ function printCurrentAccountBusinessReport(rows, all, clientWords) {
       .business-print-operation small{display:block;color:#52706b;margin-top:2px}.business-print-summary{break-inside:avoid}
       .instrument-list,.due-list{margin:0;padding-left:15px}.instrument-list li,.due-list li{margin:0 0 2px}tr{break-inside:avoid}
     </style></head><body><header><img src="${window.location.origin}/logo-espinosa-blanco.png"><div>
-      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}${keyword ? ` | Filtro: ${escapeHtml(keyword)}` : ""}</p></div></header>${currentAccountBusinessPrintHtml(groups)}
+      <h1>Estado de cuenta por operacion</h1><p>${escapeHtml(client)}${keyword ? ` | Filtro: ${escapeHtml(keyword)}` : ""}</p></div></header>
+    ${netToPay ? `<div class="summary">${currentAccountNetToPayHtml(netToPay)}</div>` : ""}${currentAccountBusinessPrintHtml(groups)}
     <button type="button" data-print-popup>Imprimir / guardar PDF</button></body></html>`);
   finishPrintPopup(popup);
 }
@@ -8905,6 +9091,13 @@ function currentAccountImputationRowsHtml(movement, imputations, colspan = 9) {
   const original = Math.abs(Number(movement.importe || 0));
   const imputed = Math.abs(Number(movement.importeImputado || 0));
   const pending = Math.abs(Number(movement.importePendiente ?? original));
+  const advances = new Map(imputations.flatMap((item) => (item.advances || []).map((advance) =>
+    [JSON.stringify([advance.id, advance.used ? item.paymentId : "origen"]), { ...advance, paymentId: item.paymentId }])));
+  const advanceHtml = [...advances.values()].map((advance) => `<p class="subtle">
+    Saldo a favor del recibo <button type="button" class="small-button" data-cc-payment-receipt="${escapeHtml(advance.id)}">${escapeHtml(advance.id)}</button>
+    ${advance.used ? ` | Usado en ${escapeHtml(advance.paymentId)}: ${moneyValue(advance.used)} (total del recibo)` : ` | Pagado de mas: ${moneyValue(advance.original)}`}
+    | <strong>Disponible: ${moneyValue(advance.available)}</strong>
+  </p>`).join("");
   const rows = imputations.map((item) => `
     <tr>
       <td>${escapeHtml(item.fecha || "-")}</td>
@@ -8917,6 +9110,7 @@ function currentAccountImputationRowsHtml(movement, imputations, colspan = 9) {
   return `
     <tr class="cc-detail-row cc-internal-row">
       <td colspan="${colspan}">
+        ${advanceHtml}
         <details>
           <summary>Control interno: ver imputaciones (${imputations.length}) <span>Original ${moneyValue(original)} | Imputado ${moneyValue(imputed)} | Saldo ${moneyValue(pending)}</span></summary>
           <table class="nested-table">
@@ -9080,6 +9274,13 @@ function currentAccountExpenseSummaryRows(rows) {
     .sort((a, b) => Math.abs(b.total) - Math.abs(a.total) || a.concept.localeCompare(b.concept, "es"));
 }
 
+function currentAccountReportNetToPay(rows, filters) {
+  if (!filters) return null;
+  return currentAccountNetToPay(rows, state.cuenta.pagos || [], {
+    ...filters, associatedAccountFilter: filters.associatedAccount, originTypeFilter: filters.originType
+  });
+}
+
 function printCurrentAccountReport(forcedType = "") {
   const type = forcedType || $("#cc-report-type").value;
   const filters = getCurrentAccountReportFilters();
@@ -9093,7 +9294,7 @@ function printCurrentAccountReport(forcedType = "") {
       return;
     }
     const all = state.cuenta.movimientos || [];
-    printCurrentAccountBusinessReport(all.filter((movement) => matchesCurrentAccountReportFilters(movement, filters, true, true)), all, filters.words);
+    printCurrentAccountBusinessReport(all.filter((movement) => matchesCurrentAccountReportFilters(movement, filters, true, true)), all, filters.words, filters);
     return;
   }
   const popup = window.open("", "_blank", "width=1100,height=850");
@@ -9138,6 +9339,7 @@ function printCurrentAccountReport(forcedType = "") {
   const commissionByClient = new Map(commissionRows.map((row) => [row.cliente, row]));
   const commissionTotal = commissionTotals.total;
   const clientNetSummary = currentAccountClientNetSummary(rows);
+  const netToPay = currentAccountReportNetToPay(rows, filters);
   const expenseRows = filters.viewMode === "CLIENTE" ? currentAccountExpenseSummaryRows(rows) : [];
   const balanceRows = [...balances.entries()]
     .map(([cliente, saldo]) => {
@@ -9167,7 +9369,7 @@ function printCurrentAccountReport(forcedType = "") {
     : pendingBalance;
   const consigneeReceivablesCard = filters.viewMode === "CONSIGNATARIA" && filters.conceptFilter !== "COMISION"
     ? `<div class="net-card"><span>A recibir de la consignataria</span><strong>${moneyValue(consigneeBuyerReceivableTotal(rows))}</strong></div>` : "";
-  const clientSummaryCards = buyerReceivablesOnly ? "" : type === "SALDOS" && filters.viewMode === "CLIENTE"
+  const clientSummaryCards = buyerReceivablesOnly ? "" : netToPay ? currentAccountNetToPayHtml(netToPay) : type === "SALDOS" && filters.viewMode === "CLIENTE"
     ? `<div><span>A cobrar por ventas</span><strong class="positive">${moneyValue(clientNetSummary.toCollect)}</strong></div><div><span>Gastos / descuentos</span><strong class="negative">-${moneyValue(clientNetSummary.discounts)}</strong></div><div class="net-card"><span>Disponible neto</span><strong class="${clientNetSummary.net >= 0 ? "positive" : "negative"}">${moneyValue(clientNetSummary.net)}</strong></div>`
     : `<div><span>${filters.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes" : "Saldo pendiente real"}</span><strong>${moneyValue(accountBalance)}</strong></div><div><span>${filters.viewMode === "CONSIGNATARIA" ? "Vencimientos informativos (sin netear)" : "Saldo pendiente"}</span><strong>${moneyValue(informationalBalance)}</strong></div>`;
   popup.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(pdfTitle)}</title><style>${currentAccountReportStyles()}</style></head><body>
@@ -9309,6 +9511,15 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
   if (selection.conceptFilter === "COBRO_CONSIGNATARIA") summary.addRow(["Concepto", "A recibir de la consignataria"]);
   summary.addRow([groups ? "Operaciones" : "Movimientos", groups ? groups.length : rows.length]);
   summary.addRow([]);
+  const netToPay = !due && (groups
+    ? (selection.accountScope ? currentAccountNetToPay(groups.flatMap((group) => group.installments), payments, selection.accountScope) : null)
+    : selection.netToPay);
+  if (netToPay) {
+    for (const [label, value] of [["Pendiente bruto a pagar ($)", netToPay.gross],
+      ["Saldo a favor aplicable ($)", netToPay.credit], ["Neto a pagar ($)", netToPay.net]]) {
+      summary.addRow([label, value]).getCell(2).numFmt = moneyFormat;
+    }
+  }
   if (due) {
     const { overdue, upcoming } = currentAccountDueTotals(rows, undefined, amount);
     styleHeader(summary.addRow(["Vencimiento", "A cobrar ($)", "A pagar ($)"]));
@@ -9342,7 +9553,7 @@ function buildCurrentAccountExcel(ExcelJS, selection, type) {
       group.id, currentAccountExcelDate(payment.fecha), payment.id, paymentReference(payment), amount / 100
     ])), receipts);
   } else {
-    if (selection.conceptFilter !== "COBRO_CONSIGNATARIA") {
+    if (selection.conceptFilter !== "COBRO_CONSIGNATARIA" && !netToPay) {
       const label = selection.viewMode === "CONSIGNATARIA" ? "Comisiones pendientes ($)" : "Saldo del filtro ($)";
       summary.addRow([label, selection.balance]).getCell(2).numFmt = moneyFormat;
     }
@@ -9959,7 +10170,7 @@ async function saveCurrentAccountPayment(printReceipt = false) {
         instrumentos: currentPaymentInstruments,
         imputaciones: paymentType === "FONDO" ? [] : plan
           ? plan.applications
-          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amountToImpute, paymentType),
+          : collectSelectedCurrentAccountImputations("[data-cc-impute]:checked, [data-cc-impute-group]:checked", amountToImpute, paymentType, advances.length > 0),
         contrapartida: $("#cc-counterparty-enabled").checked ? {
           tipo: $("#cc-counterparty-type").value,
           cliente: $("#cc-counterparty-client").value,
@@ -10510,8 +10721,16 @@ async function generateClientCommissionInvoice() {
   }
 }
 
-function selectedCurrentAccountImputationRows(selector) {
-  return $all(selector).flatMap((checkbox) => {
+function currentAccountOldestDueFirst(rows, dates) {
+  const date = (item) => dates.get(String(item.movementId)) ?? Infinity;
+  return [...rows].sort((a, b) => date(a) - date(b));
+}
+
+function selectedCurrentAccountImputationRows(selector, oldestFirst = false) {
+  const dates = oldestFirst ? new Map((state.cuenta?.movimientos || []).map((row) =>
+    [String(row.id), parseAnyLocalDate(row.vencimiento)?.getTime()])) : null;
+  const order = (rows) => dates ? currentAccountOldestDueFirst(rows, dates) : rows;
+  const rows = $all(selector).flatMap((checkbox) => {
     const available = Number(checkbox.dataset.ccPending || 0);
     const amountInput = checkbox.closest("tr")?.querySelector("[data-cc-apply-amount]");
     const requested = amountInput ? Math.min(Math.max(parseMoneyInput(amountInput.value), 0), available) : available;
@@ -10522,7 +10741,7 @@ function selectedCurrentAccountImputationRows(selector) {
           pending: Number(item.pending || 0),
           signedPending: Number(item.signedPending || item.pending || 0)
         }));
-        const allocated = allocateCurrentAccountRows(items, requested);
+        const allocated = allocateCurrentAccountRows(order(items), requested);
         const source = new Map(items.map((item) => [String(item.movementId), item]));
         return allocated.map((item) => ({
           movementId: item.movementId,
@@ -10539,6 +10758,7 @@ function selectedCurrentAccountImputationRows(selector) {
       signedPending: Math.sign(Number(checkbox.dataset.ccSignedPending || 0)) * requested
     }];
   }).filter((item) => item.movementId && item.pending > 0);
+  return order(rows);
 }
 
 function allocateCurrentAccountRows(rows, budget) {
@@ -10580,8 +10800,8 @@ function compensationAppliedSignedTotal(rows = []) {
   }, 0);
 }
 
-function collectSelectedCurrentAccountImputations(selector, availableAmount, paymentType = "") {
-  const rows = selectedCurrentAccountImputationRows(selector);
+function collectSelectedCurrentAccountImputations(selector, availableAmount, paymentType = "", oldestFirst = false) {
+  const rows = selectedCurrentAccountImputationRows(selector, oldestFirst);
   const hasPositive = rows.some((item) => item.signedPending > 0);
   const hasNegative = rows.some((item) => item.signedPending < 0);
   if (paymentType === "COMPENSACION") return compensationImputationRows(rows);
@@ -13698,6 +13918,9 @@ async function init() {
   $all("[data-cash-tab]").forEach((button) => {
     button.addEventListener("click", () => setCashTab(button.dataset.cashTab));
   });
+  $("#cash-internal-receipt-form").addEventListener("submit", saveInternalReceipt);
+  $("#cash-internal-receipt-search").addEventListener("input", renderInternalReceipts);
+  $("#cash-internal-receipt-body").addEventListener("click", handleInternalReceiptsClick);
   $("#cash-rec-form").addEventListener("submit", saveCashReconciliation);
   $("#cash-rec-clear").addEventListener("click", resetCashReconciliationForm);
   $("#cash-rec-amount").addEventListener("focus", (event) => unformatMoneyInput(event.target));
